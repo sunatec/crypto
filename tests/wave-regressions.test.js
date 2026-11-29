@@ -221,6 +221,38 @@ test('轴②进行腿终点与下一浪投影起点取 ext 之后的回撤极值
   assert.doesNotMatch(md,/(b|②):140→122/,'最后一个枢轴不应再当作 b/② 进行腿终点');
 });
 
+test('轴②将末枢轴之后 K 线的回撤新极值计入进行腿和投影', () => {
+  for (const mirrored of [false, true]) {
+    const { fine, candles } = pullbackFixture([100, 140, 115, 122]);
+    const price = (v) => mirrored ? 300 - v : v;
+    if (mirrored) {
+      for (const p of fine) {
+        p.price = price(p.price);
+        p.type = p.type === 'L' ? 'H' : 'L';
+      }
+      for (const candle of candles) {
+        candle.open = candle.high = candle.low = candle.close = price(candle.close);
+      }
+    }
+    const index = candles.length;
+    const timestamp = index * 86400;
+    candles.push({
+      index, timestamp, open: price(122), close: price(118),
+      low: price(mirrored ? 122 : 110), high: price(mirrored ? 110 : 122), volume: 1,
+    });
+
+    const cws = E.buildCurrentWaveStructures(fine, fine[0], candles);
+    assert.deepEqual(cws.pullbackExtreme, { price: price(110), type: mirrored ? 'H' : 'L', timestamp });
+    assert.equal(cws.lastPivot.price, price(122));
+    for (const id of ['connector-bx', 'reverse-impulse-2']) {
+      const { legs, projection } = cws.structures.find((s) => s.id === id);
+      assert.equal(legs[1].to, price(110));
+      assert.equal(legs[2].from, price(110));
+      assert.equal(projection.find((p) => p.mult === 1).price, price(150));
+    }
+  }
+});
+
 test('轴②最后一个枢轴本身就是回撤极值时，仍标「最近低点」且不重复另标',()=>{
   const {fine,candles}=pullbackFixture([100,140,120,130,115]);
   const cws=E.buildCurrentWaveStructures(fine,fine[0],candles,{pricePrecision:2});

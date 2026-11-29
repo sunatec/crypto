@@ -2454,14 +2454,16 @@ function buildInProgressStructure(finePivots, spanLast, candles, options = {}) {
 
   // 当前回撤子腿（仅当价格已从极值回撤、极值不是最后一根K线时才有）
   let pullback = null;
-  if (iExt >= 0 && iExt < finePivots.length - 1) {
-    const pbFine = finePivots.slice(iExt);
+  const split = iExt < finePivots.length - 1
+    ? splitPullbackAtLow(finePivots.slice(iExt), structUp, candles) : null;
+  if (split) {
+    const pbFine = split.completed;
     const pbTree = pbFine.length >= MIN_POINTS[CORRECTIVE]
       ? decompose(pbFine, candles, [CORRECTIVE], 0, ipOpts) : null;
     const upAmp = Math.abs(ext.price - spanLast.price);
     const s = structUp ? -1 : 1; // 回撤方向与上冲/下跌相反
     pullback = {
-      from: ext, to: last,
+      from: ext, to: split.trueLow, lastPivot: last,
       currentLegDir: structUp ? 'down' : 'up',
       note: '回撤，推断非确定',
       // 回撤目标 = 上冲段的斐波回撤位（非投影）
@@ -2509,12 +2511,8 @@ function buildCurrentWaveStructures(finePivots, spanLast, candles, options = {})
   if (ext === now && !extending) return null; // 还没回撤、只有一条腿，不足以定当前浪位
   const iExt = finePivots.indexOf(ext);
   const prior = iStart > 0 ? finePivots[iStart - 1] : null; // 进入极值的前腿起点
-  // 进行腿已走到的回撤极值：ext 之后反向最远的枢轴（如 87395.67 后的 79220.74）。进行腿终点与下一浪投影起点
-  // 都锚在这里，而不是最后一个枢轴——后者可能只是回撤途中的小反抽点（如 81033.69），会把更深的低点吞掉。
-  let pbExt = extending ? null : finePivots[iExt + 1];
-  for (const p of extending ? [] : finePivots.slice(iExt + 1)) {
-    if (lowConfirmed ? p.price < pbExt.price : p.price > pbExt.price) pbExt = p;
-  }
+  // 与回撤子腿共用极值口径，进行腿终点和下一浪投影从实际触及的价位量起。
+  const pbExt = extending ? null : splitPullbackAtLow(finePivots.slice(iExt), lowConfirmed, candles).trueLow;
 
   const amp1 = Math.abs(ext.price - spanLast.price); // leg1: spanLast→ext（已走）
   const amp2 = pbExt ? Math.abs(pbExt.price - ext.price) : 0; // leg2: ext→回撤极值（进行中）
@@ -2711,7 +2709,7 @@ function buildCurrentWaveStructures(finePivots, spanLast, candles, options = {})
 /**
  * 进行中结构的调试文本（技术细节块内，缩进树）。
  */
-function renderInProgressText(ips, pricePrecision) {
+function renderInProgressText(ips, pricePrecision, meta) {
   if (!ips) return '（无在建结构：当前结构大致已走完最后一浪）';
   const px = (v) => formatPrice(v, pricePrecision);
   const L = [];
@@ -2722,7 +2720,8 @@ function renderInProgressText(ips, pricePrecision) {
   if (ips.pullback) {
     const pb = ips.pullback;
     const tg = pb.fibTargets.map((t) => `${t.mult}×→${formatPrice(t.price, pricePrecision)}`).join(', ');
-    L.push(`⏳ 当前回撤子腿（未确认）：${px(pb.from.price)}→${px(pb.to.price)}（末腿${pb.currentLegDir}）｜回撤位(${pb.note}) ${tg}`);
+    const end = currentLegEndCn(pb.to, pb.lastPivot, meta, px);
+    L.push(`⏳ 当前回撤子腿（未确认）：${px(pb.from.price)}→${end.labelWithLast}（末腿${pb.currentLegDir}）｜回撤位(${pb.note}) ${tg}`);
     if (pb.subtree) L.push(renderTreeText(pb.subtree, 1, pricePrecision));
   }
   return L.join('\n');
@@ -2743,6 +2742,7 @@ function serializeInProgress(ips) {
     upStructure: ips.upTree ? serializeNode(ips.upTree, 0, null) : null,
     currentPullback: ips.pullback ? {
       from: ips.pullback.from.price, to: ips.pullback.to.price,
+      lastPivot: pt(ips.pullback.lastPivot || ips.pullback.to),
       currentLegDir: ips.pullback.currentLegDir, note: ips.pullback.note,
       fibTargets: ips.pullback.fibTargets,
       subtree: ips.pullback.subtree ? serializeNode(ips.pullback.subtree, 0, null) : null,
@@ -2808,30 +2808,51 @@ async function drillPullback(product, mainTfKey, window, fetchFn, options = {}) 
 }
 
 // 把回撤剥两截：摆动极值 → 真低点（已走完、拆形态）/ 真低点 → 今（进行中反弹、不拆）
-// structUp=true：回撤向下，极值取最高枢轴、真低点取其后最低枢轴。
-function splitPullbackAtLow(fine, structUp) {
-  if (!Array.isArray(fine) || fine.length < 2) return null;
+// structUp=true：回撤向下，极值取最高枢轴，真低点也纳入尚未形成枢轴的 K 线低点。
+function splitPullbackAtLow(fine, structUp, candles = []) {
+  if (!Array.isArray(fine) || !fine.length) return null;
   let extIdx = 0;
   for (let i = 1; i < fine.length; i += 1) {
     if (structUp ? fine[i].price > fine[extIdx].price : fine[i].price < fine[extIdx].price) extIdx = i;
   }
   const after = fine.slice(extIdx);
-  if (after.length < 2) return null;
-  let loIdx = 0;
-  for (let i = 1; i < after.length; i += 1) {
+  let loIdx = 1;
+  for (let i = 2; i < after.length; i += 1) {
     if (structUp ? after[i].price < after[loIdx].price : after[i].price > after[loIdx].price) loIdx = i;
   }
   const swingExtreme = after[0];
-  const trueLow = after[loIdx];
+  let trueLow = after[loIdx];
+  let completed = after.slice(0, loIdx + 1);
+  let tail = after.slice(loIdx);
+  let edge = null;
+  for (let i = swingExtreme.index + 1; i < candles?.length; i += 1) {
+    const candle = candles[i];
+    if (!candle) continue;
+    const price = structUp ? candle.low : candle.high;
+    const reference = edge || trueLow || swingExtreme;
+    if (structUp ? price < reference.price : price > reference.price) {
+      edge = { index: i, price, timestamp: candle.timestamp, type: structUp ? 'L' : 'H', provisional: true };
+    }
+  }
+  if (edge) {
+    trueLow = edge;
+    // 同一根 K 线内的高低先后未知，只用两侧 K 线上的枢轴，保持高低交替。
+    completed = after.filter((p) => p.index < edge.index);
+    if (completed.at(-1)?.type === edge.type) completed.pop();
+    completed.push(edge);
+    tail = after.filter((p) => p.index > edge.index);
+    if (tail[0]?.type === edge.type) tail.shift();
+    tail.unshift(edge);
+  }
+  if (!trueLow) return null;
   // 反弹极值：真低点之后离真低点最远的反向枢轴（当前 XX 连接浪的高点）
-  const tail = after.slice(loIdx);
   let bounce = tail[0];
   for (const p of tail) if (structUp ? p.price > bounce.price : p.price < bounce.price) bounce = p;
   return {
     swingExtreme,
     trueLow,
     bounceExtreme: bounce,
-    completed: after.slice(0, loIdx + 1), // 极值 → 真低点
+    completed, // 极值 → 真低点
     inProgress: tail, // 真低点 → 今
   };
 }
@@ -3682,27 +3703,32 @@ async function enrichCurrentPullback(tree, ctx, fetchFn) {
   if (!ips || !pb || ips.structUp !== true) return null; // 仅"高点回撤"（confirmed low → 上冲 → 回撤下行）
   const { product, mainTf, finePivots, candles } = ctx;
   const swingExtreme = ips.swingExtreme;
-  const trueLowMain = pb.to; // 主级别回撤末点（当前边缘）
-
   // 选子级别数据：主级别"已走完段"够拆就用主级别，否则下钻
   const iExt = finePivots.indexOf(swingExtreme);
   const mainSub = iExt >= 0 ? { tfKey: mainTf, candles, fine: finePivots.slice(iExt) } : null;
-  const mainSplit = mainSub ? splitPullbackAtLow(mainSub.fine, true) : null;
+  const mainSplit = mainSub ? splitPullbackAtLow(mainSub.fine, true, candles) : null;
+  let split = mainSplit;
   let sub = (mainSplit && mainSplit.completed.length >= MIN_POINTS[CORRECTIVE]) ? mainSub : null;
   let drilled = false;
   if (!sub) {
-    const window = { fromTs: swingExtreme.timestamp, toTs: trueLowMain.timestamp };
+    const window = { fromTs: swingExtreme.timestamp, toTs: ctx.endTs ?? candles.at(-1)?.timestamp ?? pb.to.timestamp };
     const d = await drillPullback(product, mainTf, window, fetchFn, { refresh: ctx.refresh });
-    if (d && d.fine.length >= 2) { sub = d; drilled = true; }
+    const drilledSplit = d && splitPullbackAtLow(d.fine, true, d.candles);
+    // 子级别若缺少已知新低，保留主级别结构线。
+    if (drilledSplit && (!mainSplit || drilledSplit.trueLow.price <= mainSplit.trueLow.price)) {
+      sub = d;
+      split = drilledSplit;
+      drilled = true;
+    }
   }
 
+  const structureLow = split?.trueLow || pb.to;
   const narrative = {
     level: null,
     tf: mainTf,
-    structureLine: (mainSplit && mainSplit.trueLow.price) || trueLowMain.price,
-    structureLow: { price: (mainSplit ? mainSplit.trueLow : trueLowMain).price,
-      timestamp: (mainSplit ? mainSplit.trueLow : trueLowMain).timestamp, tf: mainTf,
-      ...(!mainSplit ? { fallback: '主级别边缘' } : {}) },
+    structureLine: structureLow.price,
+    structureLow: { price: structureLow.price, timestamp: structureLow.timestamp, tf: sub?.tfKey || mainTf,
+      ...(!split ? { fallback: '主级别边缘' } : {}) },
     subDegree: null,
     combinationReading: null,
     higherDegree: null,
@@ -3710,22 +3736,18 @@ async function enrichCurrentPullback(tree, ctx, fetchFn) {
   };
   let zInputs = null;
 
-  if (sub) {
-    const split = splitPullbackAtLow(sub.fine, true);
-    if (split) {
-      narrative.structureLine = split.trueLow.price;
-      narrative.structureLow = { price: split.trueLow.price, timestamp: split.trueLow.timestamp, tf: sub.tfKey };
-      const { patterns, comboCand, fiveWave } = analyzePullbackCompleted(split.completed, sub.candles);
-      narrative.subDegree = { tf: sub.tfKey, drilled, rankedPatterns: patterns, fiveWavePatterns: fiveWave || [] };
-      const combo = readCombination(comboCand, split.trueLow, split.bounceExtreme);
-      if (combo) {
-        narrative.combinationReading = { legs: combo.legs, xxRetracePct: combo.xxRetracePct };
-        const wLeg = combo.legs.W;
-        const wAmp = wLeg ? Math.abs(wLeg.from - wLeg.to) : null;
-        zInputs = [wAmp, combo.yAmp, split.trueLow.price, split.bounceExtreme.price];
-      }
-      narrative.higherDegree = buildHigherDegreeReading({ split, patterns, combinationReading: narrative.combinationReading, fiveWave });
+  if (sub && split) {
+    const { patterns, comboCand, fiveWave } = analyzePullbackCompleted(split.completed, sub.candles);
+    narrative.subDegree = { tf: sub.tfKey, drilled, rankedPatterns: patterns, fiveWavePatterns: fiveWave || [] };
+    const combo = split.bounceExtreme.price > split.trueLow.price
+      ? readCombination(comboCand, split.trueLow, split.bounceExtreme) : null;
+    if (combo) {
+      narrative.combinationReading = { legs: combo.legs, xxRetracePct: combo.xxRetracePct };
+      const wLeg = combo.legs.W;
+      const wAmp = wLeg ? Math.abs(wLeg.from - wLeg.to) : null;
+      zInputs = [wAmp, combo.yAmp, split.trueLow.price, split.bounceExtreme.price];
     }
+    narrative.higherDegree = buildHigherDegreeReading({ split, patterns, combinationReading: narrative.combinationReading, fiveWave });
   }
 
   // 级别（书§3.3）：回撤深度按"高点 → 真低点（结构线）"度量，与前段上涨内部最大一次回撤比较
@@ -3830,7 +3852,10 @@ function renderHigherDegree(hd, n, dated, legNames = '') {
   const pct = (v) => `${(v * 100).toFixed(1)}%`;
   const L = [];
   const self = legNames ? `即轴② ${legNames} 本身的形态：` : '即轴②该进行中腿本身的形态：';
-  const head = `**读法一（⏳(进行中)腿整体）**：${self}把 ${dated(hd.extreme)}→${dated(hd.aEnd)}（运行总量 **${n(hd.gross)}**）看作平台形的 (a) 浪或联合形的 (w) 浪（其内部见上），${n(hd.aEnd.price)} 之后的反弹看作 (b) 浪或 (x) 浪；反弹最高 **${dated(hd.bounce)}**，占 (a)/(w) 的 ${pct(hd.xPct)}。`;
+  const rebound = hd.bounce.price > hd.aEnd.price
+    ? `反弹最高 **${dated(hd.bounce)}**，占 (a)/(w) 的 ${pct(hd.xPct)}。`
+    : '新低之后，本级别尚无反弹枢轴。';
+  const head = `**读法一（⏳(进行中)腿整体）**：${self}把 ${dated(hd.extreme)}→${dated(hd.aEnd)}（运行总量 **${n(hd.gross)}**）看作平台形的 (a) 浪或联合形的 (w) 浪（其内部见上），${n(hd.aEnd.price)} 之后的反弹看作 (b) 浪或 (x) 浪；${rebound}`;
   const line = `70% 线 **${n(hd.line70)}**（=${n(hd.aEnd.price)}+0.7×${n(hd.gross)}）：平台形的 (b) 浪须回撤 (a) 浪运行总量的 70% 以上（不满足一定不是平台形），联合形的 (x) 浪须回撤 (w) 浪运行总量的 70% 以上，二者是同一条线。`;
   L.push(`${head}${line}`);
   L.push('');
@@ -3882,7 +3907,8 @@ function renderCompletedReading(cr, n, dated, legNames = '', hasCombo = false, h
   const L = [];
   const nextNames = [...new Set(cr.nextLegs.map((x) => x.nextLeg))];
   const nextCn = nextNames.length ? ` ${nextNames.join(' / ')} ` : '下一腿';
-  let head = `**读法三（⏳(进行中)腿已在 ${n(cr.legEnd.price)} 走完）**：把 ${dated(cr.extreme)}→${dated(cr.legEnd)}整段看作已走完的${legNames ? ` ${legNames}` : '进行中腿'}（内部即上面的${cr.forms.join(' / ')}），${n(cr.legEnd.price)} 之后的反弹（最高 ${n(cr.bounce.price)}）就是${nextCn}的开头；轴②表里下一腿的投影正是从 ${n(cr.legEnd.price)} 起量。`;
+  const rebound = cr.bounce.price > cr.legEnd.price ? `（最高 ${n(cr.bounce.price)}）` : '（本级别尚无反弹枢轴）';
+  let head = `**读法三（⏳(进行中)腿已在 ${n(cr.legEnd.price)} 走完）**：把 ${dated(cr.extreme)}→${dated(cr.legEnd)}整段看作已走完的${legNames ? ` ${legNames}` : '进行中腿'}（内部即上面的${cr.forms.join(' / ')}），${n(cr.legEnd.price)} 之后的反弹${rebound}就是${nextCn}的开头；轴②表里下一腿的投影正是从 ${n(cr.legEnd.price)} 起量。`;
   const a = cr.zigzagA;
   if (a) {
     const [lo, hi] = a.typical;
@@ -4114,7 +4140,7 @@ function renderPullbackLegDetail(nr, pricePrecision, { md = false, verbose = fal
     const lastCn = ext.forms.some((f) => f.wxy) ? '(c)/(y)' : '(c)';
     L.push(ext.state === 'broken'
       ? `**末段延伸（已跌破 ${n(hd.aEnd.price)}）**：⏳(进行中)腿仍可是同一个${names}，末段 ${lastCn} 走到 ${n(ext.trigger)} 或继续走、新低为终点；与读法一的 (c)/(y) 进行中并列。各形态的常见目标、指引线、规则失效价与时间上限见轴③「回撤目标位」。`
-      : `**末段延伸（若跌破 ${n(ext.trigger)}）**：⏳(进行中)腿仍可是同一个${names}，末段 ${lastCn} 越过 ${n(ext.trigger)} 继续走、新低为终点，${n(ext.trigger)} 之后的反弹${hd.bounce ? `（最高 ${n(hd.bounce.price)}）` : ''}只是末段内部的反弹（如 (c) 的第 4 浪）。各形态的常见目标、指引线、规则失效价与时间上限见轴③「回撤目标位」。`);
+      : `**末段延伸（若跌破 ${n(ext.trigger)}）**：⏳(进行中)腿仍可是同一个${names}，末段 ${lastCn} 越过 ${n(ext.trigger)} 继续走、新低为终点，${n(ext.trigger)} 之后的反弹${hd.bounce?.price > ext.trigger ? `（最高 ${n(hd.bounce.price)}）` : ''}只是末段内部的反弹（如 (c) 的第 4 浪）。各形态的常见目标、指引线、规则失效价与时间上限见轴③「回撤目标位」。`);
     L.push('');
   }
   return L.join('\n');
@@ -4271,7 +4297,9 @@ function renderPullbackPlain(nr, pricePrecision) {
     } else {
       L.push(hd.state === 'reached'
         ? `现在反弹最高到 **${n(hd.bounce.price)}**，已收回这段回调的 ${pct(hd.xPct)}，过了 70% 线 ${n(hd.line70)}。可能有这几种：`
-        : `现在反弹最高到 **${n(hd.bounce.price)}**，收回了这段回调的 ${pct(hd.xPct)}。可能有这几种：`);
+        : hd.bounce.price > hd.aEnd.price
+          ? `现在反弹最高到 **${n(hd.bounce.price)}**，收回了这段回调的 ${pct(hd.xPct)}。可能有这几种：`
+          : '新低之后，本级别尚无反弹枢轴。回调仍有几种可能：');
       // pullback-internal-roles：整段有五浪类读法时，"已走完"须提示可能只是第一段（单锯齿的 (a)），"横着走"并列单锯齿
       const fiveRisk = !!(done && done.fiveWaveRisk);
       if (done) ways.push(`**已走完**：${n(hd.aEnd.price)} 就是${legNames ? ` ${legNames} ` : '这段回调'}的低点，现在的反弹是${next ? ` ${next} ` : '下一腿'}的开头。${fiveRisk ? `但若 ${n(hd.extreme.price)}→${n(hd.aEnd.price)} 本身是五浪，它只是第一段，回调还没走完。` : ''}`);
@@ -4670,7 +4698,7 @@ function deriveCurrentInternal(tree, parentCurLabel, tfLabel, pricePrecision) {
   const tf=tfLabel||'本周期',cur=parentCurLabel||'当前段';
   const legs=actual?candidateLegs(actual).map((l,i)=>({...l,dirCn:actual.points[i+1].price>=actual.points[i].price?'上涨':'下跌',current:!!actual.points[i+1].provisional})):[];
   if(ips.pullback) legs.push({name:'未定回撤',dirCn:ips.structUp?'下跌':'上涨',from:ips.swingExtreme.price,to:ips.pullback.to.price,status:'进行中',current:true});
-  const now=ips.pullback?ips.pullback.to:ips.swingExtreme;
+  const now=ips.pullback?(ips.pullback.lastPivot || ips.pullback.to):ips.swingExtreme;
   const current=legs.find(l=>l.current);
   return {refPatCn:actual?plainLabel(actual.patternId):'结构待识别',patternId:actual && actual.patternId,verificationStatus:actual?actual.score.verificationStatus:'pending',tf,cur,structUp:ips.structUp,
     startPrice:ips.invalidation,ext:ips.swingExtreme.price,now:now.price,hasPb:!!ips.pullback,legs,currentLegName:current?current.name:null,
@@ -4727,11 +4755,9 @@ function renderCurrentInternalNote(tree, tfLabel, pricePrecision, meta = null) {
   const L = [];
   L.push('## 上表内部细化导读');
   L.push('');
-  const pbTo = tree.inProgressStruct && tree.inProgressStruct.pullback && tree.inProgressStruct.pullback.to;
-  // 与轴②表同口径：未定回撤腿的终点写回撤极值，最后一个枢轴（若不同）另标
-  const legEnd = cur && cur.name === '未定回撤' ? currentLegEndCn(tree.currentWaveStructures, meta, n) : null;
-  const toCn = legEnd ? legEnd.labelWithPrice + (legEnd.lastCn ? `，${legEnd.lastCn}` : '')
-    : cur && cur.name === '未定回撤' && pbTo ? lastPivotCn(pbTo, meta, n(cur.to)) : n(cur && cur.to);
+  const pb = tree.inProgressStruct.pullback;
+  const legEnd = cur && cur.name === '未定回撤' && pb ? currentLegEndCn(pb.to, pb.lastPivot, meta, n) : null;
+  const toCn = legEnd ? legEnd.labelWithLast : n(cur && cur.to);
   const posTxt = (cur && cur.from != null) ? `（${n(cur.from)} → ${toCn}，${cur.status}）` : '（进行中）';
   L.push(`若把 **${P.curLabel}** 再细分一层（${tfLabel || '本周期'}），当前处于其 **${dispName(ci.currentLegName)} 腿**${posTxt}。`);
   L.push(`局部候选：${ci.refPatCn}；标签与 JSON 使用同一结构证据。`);
@@ -5253,7 +5279,8 @@ function renderRankedCounts(tree, pricePrecision, spikes = [], meta = null, { ve
     if (ips.pullback) {
       const pb = ips.pullback;
       // 回撤位只在轴③价位梯子列一次（slim-wave-tree-report）
-      L.push(`→ 回撤中（未确认）：${n(pb.from.price)} → ${lastPivotCn(pb.to, meta, n(pb.to.price))}（末腿${pb.currentLegDir === 'up' ? '上' : '下'}）｜回撤位见轴③`);
+      const end = currentLegEndCn(pb.to, pb.lastPivot, meta, n);
+      L.push(`→ 回撤中（未确认）：${n(pb.from.price)} → ${end.labelWithLast}（末腿${pb.currentLegDir === 'up' ? '上' : '下'}）｜回撤位见轴③`);
     } else {
       L.push('→ 仍在创新高/新低，尚未回撤，末腿进行中（未确认）。');
     }
@@ -5333,10 +5360,11 @@ function renderCurrentWaveStructures(tree, pricePrecision, meta = null) {
   L.push('# 轴② 当前反弹是什么结构（当前进行浪：可能的具体结构，按吻合排序）');
   L.push('');
   const pb = tree.inProgressStruct && tree.inProgressStruct.pullback;
-  const legEnd = currentLegEndCn(cws, meta, n);
+  const lastPivot = pb && (pb.lastPivot || pb.to);
+  const legEnd = currentLegEndCn(cws.pullbackExtreme, cws.lastPivot, meta, n);
   // 旧 JSON 无 pullbackExtreme：退回最后一个枢轴口径
   const endPrice = legEnd ? legEnd.price : cws.now;
-  const endCn = legEnd ? legEnd.label : (pb && pb.to.price === cws.now ? lastPivotCn(pb.to, meta) : '最近枢轴');
+  const endCn = legEnd ? legEnd.label : (lastPivot && lastPivot.price === cws.now ? lastPivotCn(lastPivot, meta) : '最近枢轴');
   const lastCn = legEnd && legEnd.lastCn ? `；${legEnd.lastCn}` : '';
   const closeCn = meta && meta.lastClose != null ? `；现价 ${n(meta.lastClose)}` : '';
   const ipsC = tree.inProgressStruct;
@@ -5417,7 +5445,7 @@ function situationAssessment(tree, candles, finePivots) {
     // 进行中结构：两个锚点（摆动极值 + 当前价）与当前浪位一句话所需数据
     inProgressStruct: ips,
     swingExtreme: ips ? ips.swingExtreme : null,
-    currentPrice: ips && ips.pullback ? ips.pullback.to : (ip ? ip.to : null),
+    currentPrice: ips && ips.pullback ? (ips.pullback.lastPivot || ips.pullback.to) : (ip ? ip.to : null),
   };
 }
 
@@ -5495,7 +5523,10 @@ function collectPriceLevels(tree, meta = null) {
   }
   const etl = hdl ? extensionPlainTargets(nr.extensionReading) : null;
   if (etl) etl.targets.forEach((t) => add(t.price, `${etl.down ? '跌破' : '升破'} ${formatPrice(etl.trigger, tree.pricePrecision)} 后目标${t.conf || t.forms.size > 1 ? '（多种读法共振）' : ''}`));
-  else if (ips && ips.pullback && ips.pullback.to) add(ips.pullback.to.price, `最近${ips.pullback.to.type === 'H' ? '高' : '低'}点`);
+  else if (ips && ips.pullback) {
+    const lastPivot = ips.pullback.lastPivot || ips.pullback.to;
+    add(lastPivot.price, `最近${lastPivot.type === 'H' ? '高' : '低'}点`);
+  }
   // 近端触发线：与进行中腿同一条腿时已被回撤位覆盖，不重复
   const nt = a.nearTerm;
   const sameLeg = nt && ips && ips.swingExtreme && Math.abs(nt.to - ips.swingExtreme.price) < 1e-9 && Math.abs(nt.from - ips.invalidation) < 1e-9;
@@ -5979,7 +6010,7 @@ function renderNarrative(meta, tree, pricePrecision) {
     const moveCn = ips.structUp ? '上冲' : '下跌';
     const pbVerb = ips.structUp ? '回落' : '反抽';
     let line = `当前处境：**${px(b.price)}** 之后先${moveCn}到 **${px(ext.price)}**`;
-    line += hasPb ? `，之后${pbVerb}到 **${px(nowPt.price)}**（今天）` : `（仍在创新${ips.structUp ? '高' : '低'}）`;
+    line += hasPb ? `，之后${pbVerb}触及 **${px(nowPt.price)}**` : `（仍在创新${ips.structUp ? '高' : '低'}）`;
     line += '，具体结构见轴②，目标价与时间窗见轴③。';
     L.push(line);
   } else if (tree.inProgress) {
@@ -6084,7 +6115,7 @@ function renderBrief(meta, tree, { withTitle = true } = {}) {
     const close = meta && meta.lastClose != null ? Number(meta.lastClose) : null;
     const extP = ips.swingExtreme.price;
     const beyond = close != null && (ips.structUp ? close > extP : close < extP);
-    const pt = hasPb ? ips.pullback.to : null;
+    const pt = hasPb ? (ips.pullback.lastPivot || ips.pullback.to) : null;
     // 引擎已把越过的新极值并入摆动段（track-live-swing-extreme），beyond 只剩旧 JSON 的兜底
     if (beyond) line += `，现 ${px(close)} 已${ips.structUp ? '越过' : '跌破'} ${px(extP)}，仍在延伸中。`;
     else if (hasPb) line += `，目前处于${pbCn}/震荡中（${lastPivotCn(pt, meta, px(pt.price))}${close != null ? `，现 ${px(close)}` : ''}）。`;
@@ -6184,24 +6215,24 @@ function swingLegsCn(ips, n) {
   }).join(' ｜ ');
 }
 
-// 进行中段的终点是最后一个已确认枢轴而非现价：统一标成「最近低点/高点 @ 日期」，免得读者当成现价。
-// prefix='回撤' 时标成「回撤低点/高点 @ 日期」，用于进行腿已走到的回撤极值。
+// 最近枢轴标「最近低点/高点」，进行腿实际触及的极值可标「回撤低点/高点」。
 function lastPivotCn(pt, meta, priceTxt = '', prefix = '最近') {
   const when = pt && pt.timestamp != null ? scopeTime(new Date(pt.timestamp * 1000).toISOString(), meta, 'bar') : null;
   return `${prefix}${pt && pt.type === 'H' ? '高点' : '低点'}${priceTxt ? ` ${priceTxt}` : ''}${when ? ` @ ${when}` : ''}`;
 }
 
-// 轴②进行腿：终点=回撤极值；最后一个枢轴若不是它（回撤途中又反抽），另起一句标出，避免与腿终点混读。
-function currentLegEndCn(cws, meta, n) {
-  const pe = cws && cws.pullbackExtreme;
+// 进行腿取回撤极值为终点，另标与之不同的最近枢轴。
+function currentLegEndCn(pe, lp, meta, n) {
   if (!pe) return null;
-  const lp = cws.lastPivot;
-  const prefix = !lp || lp.price === pe.price ? '最近' : '回撤';
+  const distinct = lp && (lp.price !== pe.price || lp.timestamp !== pe.timestamp || lp.type !== pe.type);
+  const prefix = distinct ? '回撤' : '最近';
+  const labelWithPrice = lastPivotCn(pe, meta, n(pe.price), prefix);
+  const lastCn = distinct ? lastPivotCn(lp, meta, n(lp.price)) : '';
   return {
     price: pe.price,
     label: lastPivotCn(pe, meta, '', prefix),
-    labelWithPrice: lastPivotCn(pe, meta, n(pe.price), prefix),
-    lastCn: prefix === '回撤' ? lastPivotCn(lp, meta, n(lp.price)) : '',
+    labelWithLast: labelWithPrice + (lastCn ? `，${lastCn}` : ''),
+    lastCn,
   };
 }
 
@@ -6299,7 +6330,7 @@ function renderMarkdownReport(meta, tree, userEval, context = {}) {
     lines.push('**进行中结构（未确认）**');
     lines.push('');
     lines.push('```');
-    lines.push(renderInProgressText(tree && tree.inProgressStruct, pricePrecision));
+    lines.push(renderInProgressText(tree && tree.inProgressStruct, pricePrecision, meta));
     lines.push('```');
     lines.push('');
   }
@@ -6331,12 +6362,13 @@ function legBars(a, b) { return Math.abs((b.index || 0) - (a.index || 0)); }
 
 // wave-3 结构验证清单（探索 C：只做书内结构验证，不引入动量）：判"新推动3浪"前逐条查。
 // 面向"低点之后的上涨"（structUp）；数据不足则标"无法验证"。
-function wave3Checklist(tree, pricePrecision) {
+function wave3Checklist(tree, pricePrecision, lastClose) {
   const ips = tree && tree.inProgressStruct;
   if (!ips || !ips.upTree || !ips.upTree.primary || !ips.structUp) return null;
   const up = ips.upTree.primary;
   const start = ips.invalidation;            // 上涨起点（全局低，如 57718）= 候选第1浪起点
-  const nowP = ips.pullback ? ips.pullback.to.price : ips.swingExtreme.price;
+  const lastPivot = ips.pullback && (ips.pullback.lastPivot || ips.pullback.to);
+  const nowP = Number.isFinite(lastClose) ? lastClose : (lastPivot || ips.swingExtreme).price;
   const w1High = up.points[1] ? up.points[1].price : null;   // 首个上冲子腿的顶 = 候选第1浪高点
   const w2Low = up.points[2] ? up.points[2].price : null;    // 其后回撤低 = 候选第2浪低点
   // 前一轮下跌的关键结构高点：主结构里最后一个高点（如 W-X-Y 的 x 顶）
@@ -6529,7 +6561,7 @@ function renderStructuredReport(meta, tree, candles, fine) {
   }
   L.push('');
   // wave-3 验证清单（判"新推动3浪"前的书内结构验证，去动能）
-  const w3 = wave3Checklist(tree, meta && meta.pricePrecision);
+  const w3 = wave3Checklist(tree, meta && meta.pricePrecision, meta.lastClose);
   if (w3) {
     L.push('**"新推动 3 浪"方案的结构验证（书内、不含动量；不得因涨幅大直接判 3 浪）：**');
     w3.forEach((c) => L.push(`- ${c.pass ? '✅' : '❌'} ${c.item}（${c.note}）`));

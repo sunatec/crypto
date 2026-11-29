@@ -1,0 +1,20 @@
+﻿swingChar: driving | 极值: 87395.67
+候选数：177
+
+#1 impulse-strict [driving] ｜硬违规=0 越界和=0.000 指引命中=2 跨级别=1 复杂度=1｜验证=pending
+    已证角色=1/5 pendingRatio=0.800
+    腿1 [impulse|leading] verified｜采用=diagonal-leading@4h｜57800.19→66956.15
+    腿2 [corrective-no-triangle] pending｜采用=zigzag@1d｜66956.15→62275
+    腿3 [impulse] pending｜采用=impulse-strict@1d｜62275→81478.87
+    腿4 [corrective] pending｜采用=flat@1d｜81478.87→74967.97
+    腿5 [impulse|ending] pending｜采用=-@-｜74967.97→87395.67
+    腿: 57800.19 → 66956.15 → 62275 → 81478.87 → 74967.97 → 87395.67
+#2 zigzag [corrective] ｜硬违规=0 越界和=0.000 指引命中=3 跨级别=0 复杂度=1｜验证=pending
+    已证角色=0/3 pendingRatio=1.000
+    腿a [impulse|leading] pending｜采用=impulse-strict@1d｜57800.19→81478.87
+    腿b [corrective] pending｜采用=flat@1d｜81478.87→74967.97
+    腿c [impulse|ending] pending｜采用=-@-｜74967.97→87395.67
+    腿: 57800.19 → 81478.87 → 74967.97 → 87395.67
+#3 zigzag-double [corrective] ｜硬违规=1 越界和=0.005 指引命中=0 跨级别=0 复杂度=2｜验证=invalid
+    已证角色=0/3 pendingRatio=1.000
+    腿: 57800.19 → 82300 → 74967.97 → 87395.67
