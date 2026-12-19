@@ -198,22 +198,49 @@ test('enrichCurrentPullback：高点回撤经下钻产出 subDegree/structureLin
       pullback: { from: swingHigh, to: edge, currentLegDir: 'down' },
     },
   };
-  const fetchStub = async () => stub1hCandles();
+  const fetchStub = async () => stub1hCandles().map((c) => ({ ...c, timestamp: c.timestamp + 10 * 3600 }));
   const res = await enrichCurrentPullback(
     tree, { product: 'X-USD', mainTf: '1d', finePivots, candles: [] }, fetchStub,
   );
   assert.ok(res, '应产出叙述');
   assert.ok(res.subDegree && res.subDegree.drilled, '应标记已下钻');
-  assert.equal(res.subDegree.tf, '1h');
+  assert.equal(res.subDegree.tf, '4h');
   assert.ok(Number.isFinite(res.structureLine));
   assert.equal(res.structureLow.price, res.structureLine);
-  assert.equal(res.structureLow.tf, '1h');
+  assert.equal(res.structureLow.tf, '4h');
   assert.match(res.text, /2023-11-15 \d\d:\d\d UTC/);
   assert.ok(res.level && res.level.level, '应给出级别');
   assert.ok(typeof res.text === 'string' && res.text.includes('进行腿细化') && res.text.includes('回撤目标位'));
   assert.deepEqual(res.axis2Roles, [], '无轴②结构时身份为空');
   // 挂到 pullback 上，供序列化/渲染读取
   assert.equal(tree.inProgressStruct.pullback.narrative, res);
+});
+
+test('enrichCurrentPullback：未形成枢轴的新低更新结构线、形态和回撤幅度', async () => {
+  const finePivots = [...RALLY, pv(155, 'L', 6), pv(165, 'H', 7), pv(140, 'L', 8), pv(143, 'H', 9)];
+  const swingExtreme = RALLY.at(-1);
+  const edge = pv(133, 'L', 10);
+  const candles = [...finePivots, edge].map((p) => ({
+    timestamp: p.timestamp, open: p.price, high: p.price, low: p.price, close: p.price,
+  }));
+  const tree = { inProgressStruct: {
+    structUp: true, swingExtreme, rallyStart: RALLY[0],
+    pullback: { from: swingExtreme, to: finePivots.at(-1), fibTargets: [] },
+  } };
+  const nr = await enrichCurrentPullback(tree, { mainTf: '1d', finePivots, candles }, async () => {
+    assert.fail('日线枢轴足够，无需下钻');
+  });
+
+  assert.deepEqual(nr.structureLow, { price: 133, timestamp: edge.timestamp, tf: '1d' });
+  assert.equal(nr.structureLine, 133);
+  assert.equal(nr.level.depth, 42);
+  assert.match(nr.text, /回撤至结构低点 \*\*133\*\*/);
+  assert.ok(nr.subDegree.rankedPatterns.length > 0);
+  assert.ok(nr.subDegree.rankedPatterns.every((p) => p.points.at(-1).price === 133));
+  assert.equal(nr.higherDegree.bounce.price, 133, '此前反弹高点不能计入新低之后的反弹');
+  assert.equal(nr.zwaveTargets, null, '新低之后尚无反弹枢轴，不能从新低投影 (z) 浪');
+  assert.match(nr.text, /本级别尚无反弹枢轴/);
+  assert.equal(finePivots.at(-1).price, 143, '主树的枢轴序列保持原样');
 });
 
 test('zwaveProjection：破位路径各档在 trigger 之下且逐档加深；trigger 之上的等长位单列（BTC 82510 案例）', () => {

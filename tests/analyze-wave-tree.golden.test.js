@@ -261,10 +261,10 @@ test('金标准：顶层位置待定的楔形备选按父级 A 浪定名为引�
   assert.ok(brief.includes('备选：引导楔形（大级别之字形 A 浪，现反弹为 B 浪）'), brief);
 });
 
-test('金标准：进行中段终点标为最近枢轴（带日期），现价取最新收盘；越过摆动极值时不再说回调中', () => {
+test('金标准：回撤终点、最近枢轴和现价分开标注；越过摆动极值时不再说回调中', () => {
   const { tree } = buildGoldenTree();
   const ips = tree.inProgressStruct;
-  const pt = ips.pullback.to, ext = ips.swingExtreme.price;
+  const pt = ips.pullback.lastPivot || ips.pullback.to, ext = ips.swingExtreme.price;
   const when = new Date(pt.timestamp * 1000 + 8 * 3600 * 1000).toISOString().slice(0, 10); // UTC+8 日期
   const kind = pt.type === 'H' ? '最近高点' : '最近低点';
   const meta = { product: 'BTC-USD', timeframe: '1d', startUtc: new Date().toISOString(), endUtc: new Date().toISOString(), generatedAtUtc: new Date().toISOString(), source: 'fixture', sampleCount: 314, lastClose: (pt.price + ext) / 2 };
@@ -276,10 +276,19 @@ test('金标准：进行中段终点标为最近枢轴（带日期），现价�
   assert.notEqual(pe.price, pt.price, '夹具应覆盖"回撤极值≠最后一个枢轴"的情形');
   const peWhen = new Date(pe.timestamp * 1000 + 8 * 3600 * 1000).toISOString().slice(0, 10);
   const peKind = pe.type === 'H' ? '回撤高点' : '回撤低点';
+  const endText = `${peKind} ${P(pe.price)} @ ${peWhen}`;
+  const recentText = `${kind} ${P(pt.price)} @ ${when}`;
+  assert.ok(md.includes(`→ 回撤中（未确认）：${P(ext)} → ${endText}，${recentText}`), '轴①应分开标回撤终点及最近枢轴');
   assert.ok(md.includes(`→ ${P(pe.price)}（${peKind} @ ${peWhen}）**；${kind} ${P(pt.price)} @ ${when}；现价 ${P(meta.lastClose)}`), '轴②开头应标回撤极值，并分开标最近枢轴与现价');
   assert.ok(!md.includes('## 上表内部细化导读'), '内部导读只在 verbose');
   const mdV = t.renderMarkdownReport(meta, tree, null, { verbose: true });
   assert.ok(mdV.includes(`→ ${peKind} ${P(pe.price)} @ ${peWhen}，${kind} ${P(pt.price)} @ ${when}，进行中）`), '轴②内部导读与表同口径');
+  assert.ok(mdV.includes(`当前回撤子腿（未确认）：${P(ext)}→${endText}，${recentText}`), '调试输出与回撤终点一致');
+  const json = t.serializeInProgress(ips).currentPullback;
+  assert.equal(json.to, pe.price);
+  assert.equal(json.lastPivot.price, pt.price);
+  assert.equal(json.lastPivot.timestamp, pt.timestamp);
+  if (json.subtree) assert.equal(json.subtree.points.at(-1).price, pe.price);
   assert.ok(!md.includes('（现在）'), '不应再把最近枢轴称为现在');
   const beyond = t.renderBrief({ ...meta, lastClose: ext * 1.01 }, tree);
   // track-live-swing-extreme：越过即并入摆动段，简报与轴②同写"仍在延伸中"，不再出现"回调或已结束"
@@ -301,7 +310,7 @@ test('金标准：摆动段内部三波列出各腿（括号记号低一级）�
   assert.ok(legs.includes('(b) 64669.42 → 62452.52 顺势平台形 ⏳子浪待验证'), legs);
   assert.ok(md.includes('内部走出偏调整的 3 波形态（单锯齿，待确认）'), '简报第 2 条应带形态名');
   assert.ok(md.includes('内部性格：**三波(偏调整，单锯齿，待确认)**'), '轴②开头应带形态名');
-  assert.ok(/→ 回撤中（未确认）：[\d.]+ → 最近(高|低)点 /.test(md) && !md.includes('→ 现回撤中（未确认）'), '轴①回撤行应标最近枢轴');
+  assert.ok(/→ 回撤中（未确认）：[\d.]+ → 回撤(高|低)点 /.test(md) && !md.includes('→ 现回撤中（未确认）'), '轴①回撤行应标真实回撤极值');
 });
 
 test('金标准：元信息与数浪范围紧随标题、位于简报 4 条之前', () => {
