@@ -1,0 +1,9 @@
+{
+  "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/candidate-audit.pine",
+  "sha256": "aad5e5526f4b94f15c09b254d57dc377c70a648293e92d3e4307412c1376f321",
+  "bytes": 184901,
+  "coreHash": "7bea4f3a789c862e6beaa3ea2f21e60843f21b52c13cc4e7f9a7db61ba5479d0",
+  "productionSha256": "3f2bd7e1d33a36ab23f5589b545c79dbaa542e169eb311506e418e73c5a862df",
+  "scope": "candidate preview timestamps/outcomes only; read-only in a separate indicator",
+  "execution": "TradingView 1m Bar Replay, 2026-12-19: unique candidates 3, confirmed 3, candidate-to-confirm 3, confirmed-without-candidate 0"
+}
