@@ -16,3 +16,10 @@ BTC-USD_*.json
 # Python 缓存与一次性探针脚本
 __pycache__/
 _probe_*.js
+
+# 凭证、交易日记数据与账户快照（含隐私/资金信息，不入库）
+.env
+journal/data/
+journal/exports/
+account/latest.*
+account/history/

@@ -1,0 +1,10 @@
+{
+  "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/signal-live-validation-fixed.pine",
+  "sha256": "c4483a851d9e836283653c4d9aae0331921b550f15113ef31e8b0ccee62f79c4",
+  "bytes": 195986,
+  "baseSha256": "15166711b6badaebeec179253956407b3ebe574f7dcc7a8dbb2804a31537fd30",
+  "requestedStart": 1797266580000,
+  "requestedStartUtc": "2026-12-14T16:43:00.000Z",
+  "scope": "fixed-start reload snapshot for RT5.2 live digest comparison",
+  "execution": "awaiting live TradingView run"
+}

@@ -1,0 +1,58 @@
+{
+  "capturedAt": "2026-12-10T10:07:00+08:00",
+  "layout": "缠论信号验收",
+  "symbol": "BINANCE:BTCUSDT",
+  "timeframe": "1",
+  "script": "缠论原文·预览",
+  "alertCondition": "任何 alert() 函数调用",
+  "source": "TradingView desktop AX accessibility tree (日志 tab)",
+  "panelAtCapture": {
+    "effectiveStartUtc": "2026-12-06 14:34",
+    "buyMarks": 5,
+    "sellMarks": 3,
+    "d1d2d3": [8, 0, 0],
+    "note": "买卖点标记买5/卖3 = 8，与下列日志条数一致"
+  },
+  "entries": [
+    {
+      "localFire": "2026-12-10 07:49:00",
+      "text": "缠论买卖点 BINANCE:BTCUSDT 1 L1 三卖点 价格 49906.20 发生 2026-12-09 21:50 UTC 确认 2026-12-09 23:49 UTC ID BINANCE:BTCUSDT/1/0.01/L1/third/chanlun-research-0.1/BINANCE:BTCUSDT/1/0.01/N/102/1796851080000"
+    },
+    {
+      "localFire": "2026-12-10 00:31:00",
+      "text": "缠论买卖点 BINANCE:BTCUSDT 1 L1 三买点 价格 50495.00 发生 2026-12-09 15:58 UTC 确认 2026-12-09 16:31 UTC ID BINANCE:BTCUSDT/1/0.01/L1/third/chanlun-research-0.1/BINANCE:BTCUSDT/1/0.01/N/98/1796830020000"
+    },
+    {
+      "localFire": "2026-12-09 21:18:00",
+      "text": "缠论买卖点 BINANCE:BTCUSDT 1 L1 三买点 价格 48490.83 发生 2026-12-09 11:25 UTC 确认 2026-12-09 13:18 UTC ID BINANCE:BTCUSDT/1/0.01/L1/third/chanlun-research-0.1/BINANCE:BTCUSDT/1/0.01/N/94/1796812560000"
+    },
+    {
+      "localFire": "2026-12-09 17:10:00",
+      "text": "缠论买卖点 BINANCE:BTCUSDT 1 L1 三买点 价格 47990.01 发生 2026-12-09 08:27 UTC 确认 2026-12-09 09:10 UTC ID BINANCE:BTCUSDT/1/0.01/L1/third/chanlun-research-0.1/BINANCE:BTCUSDT/1/0.01/N/90/1796802180000"
+    },
+    {
+      "localFire": "2026-12-08 04:52:00",
+      "text": "缠论买卖点 BINANCE:BTCUSDT 1 L1 盘背卖点 价格 48266.67 发生 2026-12-07 18:28 UTC 确认 2026-12-07 20:52 UTC ID BINANCE:BTCUSDT/1/0.01/L1/consolidation-divergence-point/chanlun-research-0.1/BINANCE:BTCUSDT/1/0.01/N/65/1796664780000"
+    },
+    {
+      "localFire": "2026-12-08 01:05:00",
+      "text": "缠论买卖点 BINANCE:BTCUSDT 1 L1 三买点 价格 47335.56 发生 2026-12-07 16:30 UTC 确认 2026-12-07 17:05 UTC ID BINANCE:BTCUSDT/1/0.01/L1/third/chanlun-research-0.1/BINANCE:BTCUSDT/1/0.01/N/62/1796657940000"
+    },
+    {
+      "localFire": "2026-12-07 22:46:00",
+      "text": "缠论买卖点 BINANCE:BTCUSDT 1 L1 三卖点 价格 46799.99 发生 2026-12-07 13:35 UTC 确认 2026-12-07 14:46 UTC ID BINANCE:BTCUSDT/1/0.01/L1/third/chanlun-research-0.1/BINANCE:BTCUSDT/1/0.01/N/59/1796649300000"
+    },
+    {
+      "localFire": "2026-12-07 16:27:00",
+      "text": "缠论买卖点 BINANCE:BTCUSDT 1 L1 三买点 价格 47741.88 发生 2026-12-07 07:44 UTC 确认 2026-12-07 08:27 UTC ID BINANCE:BTCUSDT/1/0.01/L1/third/chanlun-research-0.1/BINANCE:BTCUSDT/1/0.01/N/54/1796626080000"
+    }
+  ],
+  "match": {
+    "logCount": 8,
+    "panelBuySellMarks": "5+3=8",
+    "eachFireEqualsConfirmLocal": true,
+    "timezoneNote": "界面本地时区 UTC+8；确认时刻 UTC + 8h = 日志触发时刻",
+    "uniqueIds": true,
+    "oncePerConfirm": true
+  }
+}

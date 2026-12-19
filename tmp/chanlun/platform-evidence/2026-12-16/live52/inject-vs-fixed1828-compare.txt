@@ -1,0 +1,11 @@
+online records=5 digest=5:591028204:686949816
+fixed  records=5 digest=5:591028204:686949816
+online header digest match=true
+fixed header digest match=true
+record arrays identical=true
+all fields identical=true
+rec1: id=4/1797283380000 type=third layer=L1 side=-1 price=4654055 occurred=1797285000000 confirmed=1797287100000 rule=B-003/E-010 deps=3
+rec2: id=10/1797317640000 type=third layer=L1 side=-1 price=4441629 occurred=1797320520000 confirmed=1797323880000 rule=B-003/E-010 deps=3
+rec3: id=13/1797339780000 type=third layer=L1 side=1 price=4464100 occurred=1797347700000 confirmed=1797350700000 rule=B-003/E-010 deps=3
+rec4: id=19/1797362700000 type=third layer=L1 side=1 price=4539441 occurred=1797365880000 confirmed=1797367980000 rule=B-003/E-010 deps=3
+rec5: id=22/1797372060000 type=third layer=L1 side=-1 price=4538715 occurred=1797373500000 confirmed=1797378420000 rule=B-003/E-010 deps=3

@@ -1982,6 +1982,7 @@ type ChanSignalLayer
     int count = 0
     int dropped = 0
     int signalLimit = 128
+    bool blocked = false
     array<ChanComponent> recent
     array<ChanSignalMemo> memos
     array<ChanSignalWait> waits
@@ -2068,14 +2069,19 @@ chan_signal_wset(ChanCenterState centers, ChanMovementState movements) =>
     result
 
 // Appends a confirmed signal: only ever added to, never changed afterwards.
+// At the layer limit the new signal is refused and this layer stops confirming.
+// Already confirmed signals stay; morphology is not touched here.
 chan_signal_emit(ChanSignalLayer state, ChanSignal signal) =>
-    state.signals.push(signal)
-    if state.signals.size() > state.signalLimit
-        state.signals.shift()
+    bool accepted = false
+    if not state.blocked and state.signals.size() < state.signalLimit
+        state.signals.push(signal)
+        state.events.push(signal)
+        state.count += 1
+        accepted := true
+    else
+        state.blocked := true
         state.dropped += 1
-    state.events.push(signal)
-    state.count += 1
-    true
+    accepted
 
 // D-001/M-003 hard conditions in a fixed order: new extreme, then areas available, then C smaller than A.
 chan_signal_decide(ChanSignalLayer state, ChanSignalMemo memo, string type, string ruleId, ChanComparison comparison, array<string> dependencies, ChanComponent c, int d) =>
@@ -2088,12 +2094,12 @@ chan_signal_decide(ChanSignalLayer state, ChanSignalMemo memo, string type, stri
         reason := "area-not-smaller"
     if reason == ""
         ChanSignal signal = ChanSignal.new(state.contextId + "/L" + str.tostring(state.layer) + "/" + type + "/" + c.id, type, state.layer, d == 1 ? -1 : 1, c.realEndTicks, c.realEndTime, c.confirmedAt, dependencies, comparison, ruleId)
-        chan_signal_emit(state, signal)
-        if type == "first"
-            memo.firstDone := true
-            state.waits.push(ChanSignalWait.new(signal.id, c.id, d, c.realEndTicks))
-        else
-            memo.consolidationDone := true
+        if chan_signal_emit(state, signal)
+            if type == "first"
+                memo.firstDone := true
+                state.waits.push(ChanSignalWait.new(signal.id, c.id, d, c.realEndTicks))
+            else
+                memo.consolidationDone := true
     else
         state.notes.push(ChanSignalNote.new(type, reason, comparison, dependencies))
     true
@@ -2163,7 +2169,7 @@ chan_signal_third(ChanSignalLayer state, ChanCenter closed, ChanComponent ret) =
 // One confirmed part of this layer, after the layer's Z and R have consumed it.
 chan_signal_layer_step(ChanSignalLayer source, ChanCenterState centers, ChanMovementState movements, ChanComponent component, ChanMacd macd) =>
     ChanSignalLayer state = chan_signal_layer_clone(source)
-    if component.ordinal > source.lastOrdinal
+    if component.ordinal > source.lastOrdinal and not source.blocked
         state.lastOrdinal := component.ordinal
         state.recent.push(component)
         if state.recent.size() > 6
@@ -2785,12 +2791,12 @@ chan_r_linked_signal(ChanMovement movement, ChanSignalLayer owner) =>
     linked
 
 // matched: same time and price; offset: the last centre has a first-class signal elsewhere; none: it has none;
-// unknown: none was found but older signals of the layer were recycled.
+// unknown: none was found but this layer stopped confirming after its signal budget filled.
 chan_r_endpoint_verdict(ChanMovement movement, ChanSignal linked, ChanSignalLayer owner) =>
     string verdict = "none"
     if not na(linked)
         verdict := linked.occurredAt == movement.endTime and linked.priceTicks == movement.endTicks ? "matched" : "offset"
-    else if owner.dropped > 0
+    else if owner.dropped > 0 or owner.blocked
         verdict := "unknown"
     verdict
 
@@ -3013,6 +3019,10 @@ if barstate.islast
     chan_draw_sweep(drawings)
     string centerRelation = centers.relationKind == "up-continuation" ? "上移延续证据" : centers.relationKind == "down-continuation" ? "下移延续证据" : centers.relationKind == "range-overlap" ? "波动重叠：扩展证据" : centers.relationKind == "core-overlap" ? "核心重叠：关系待核验" : centers.relationKind == "new-center-pending" ? "离开已证实：等待新中枢" : "等待中枢关系"
     string condition = chan_status_text(chan_status_code(engine, analysisWindow, supported))
+    // Overflow stops only that layer's later confirmations; the notice names the stopped layers.
+    string signalStop = (signals.d1.blocked ? " L1" : "") + (signals.d2.blocked ? " L2" : "") + (signals.d3.blocked ? " L3" : "")
+    if signalStop != ""
+        condition := condition + "\n信号受限：" + signalStop + " 停止确认"
     table.cell(status, 0, 0, "缠论形态 · " + viewMode + "视图", text_color = color.orange, bgcolor = statusBackground, text_size = statusFontSize)
     table.cell(status, 0, 1, condition, text_color = color.rgb(255, 211, 128), bgcolor = statusBackground, text_size = statusFontSize)
     table.cell(status, 0, 2, "有效起点：" + (na(visible.effectiveStart) ? "等待" : str.format_time(visible.effectiveStart, "yyyy-MM-dd HH:mm", "UTC") + " UTC"), text_color = statusMuted, bgcolor = statusBackground, text_size = statusFontSize)

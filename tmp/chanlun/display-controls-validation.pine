@@ -1808,15 +1808,21 @@ chan_draw_delete(ChanDrawRegistry registry, int index) =>
         label.delete(record.labelId)
     true
 
+// Confirmed signal marks are never the first victim of the global label budget; they only go when nothing else is left.
 chan_draw_oldest(ChanDrawRegistry registry, string primitive, string category) =>
     int found = -1
+    int protectedFound = -1
     if registry.records.size() > 0
         for index = 0 to registry.records.size() - 1
             ChanDrawing record = registry.records.get(index)
             if (primitive == "" or record.primitive == primitive) and (category == "" or record.category == category)
-                found := index
-                break
-    found
+                if category == "" and str.startswith(record.category, "D-signal")
+                    if protectedFound < 0
+                        protectedFound := index
+                else
+                    found := index
+                    break
+    found >= 0 ? found : protectedFound
 
 chan_draw_put(ChanDrawRegistry registry, ChanDrawSpec spec) =>
     if na(spec.x1) or na(spec.x2) or na(spec.y1) or na(spec.y2) or spec.x2 < spec.x1 or spec.width < 1 or spec.fontSize < 1 or spec.fillTransparency < 0 or spec.fillTransparency > 100
@@ -1879,10 +1885,18 @@ chan_draw_put(ChanDrawRegistry registry, ChanDrawSpec spec) =>
                 "N-caption" => label.style_label_up
                 "F" => label.style_label_right
                 "K-caption" => label.style_label_up
+                "D-signal-buy" => label.style_label_up
+                "D-signal-sell" => label.style_label_down
+                "D-candidate-buy" => label.style_label_up
+                "D-candidate-sell" => label.style_label_down
+                "D-diag-top" => label.style_label_down
+                "D-diag-bottom" => label.style_label_up
                 => label.style_none
             label.set_style(record.labelId, captionStyle)
-            label.set_color(record.labelId, color.new(spec.hue, 100))
-            label.set_textcolor(record.labelId, spec.hue)
+            // Confirmed signals are solid; candidates and structure captions are hollow text.
+            bool solidMark = str.startswith(spec.category, "D-signal")
+            label.set_color(record.labelId, solidMark ? spec.hue : color.new(spec.hue, 100))
+            label.set_textcolor(record.labelId, solidMark ? color.white : spec.hue)
             bool diagnosticCaption = spec.category == "F" or spec.category == "F-confirmation" or spec.category == "S-confirmation" or spec.category == "K-caption" or str.startswith(spec.category, "S-feature-")
             label.set_size(record.labelId, diagnosticCaption ? math.min(12, spec.fontSize) : spec.fontSize)
     true

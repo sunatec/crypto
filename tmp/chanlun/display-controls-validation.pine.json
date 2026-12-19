@@ -1,10 +1,10 @@
 {
   "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/display-controls-validation.pine",
-  "productionSha256": "8d3b7e4ec761e49c91bbacad93a4e826f96da835d047710f58578eaa4bba0975",
-  "sha256": "04e36a2ee0345455e9758694110ba1b047a0f8ce6ff0d104a527a83c47b6c04a",
+  "productionSha256": "3f2bd7e1d33a36ab23f5589b545c79dbaa542e169eb311506e418e73c5a862df",
+  "sha256": "e812ac9d7f665e91c52440345e73e6116b7f692923bed785c52fd3e650792d03",
   "coreHash": "7bea4f3a789c862e6beaa3ea2f21e60843f21b52c13cc4e7f9a7db61ba5479d0",
-  "rendererHash": "2c6f612871b491c7b5600ee41252c8d26374641330f32bcfabecf3560c5c8c84",
-  "bytes": 126430,
+  "rendererHash": "25d1d7dbb5765d05ef4e6f0a5caf05bbc7ba4807b41146cf484e9c4501974840",
+  "bytes": 127368,
   "cases": 5,
   "execution": "not run in Pine"
 }

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {extractCore} from './build-validation.mjs';
 import {sha} from './import-market-csv.mjs';
@@ -39,6 +40,21 @@ type ChanPressureAudit
     int peakUpperSources = 0
     int levelHash = 0
     int capped = 0
+    int signalBars = 0
+    int macdPeak = 0
+    int macdDropped = 0
+    int d1 = 0
+    int d2 = 0
+    int d3 = 0
+    int signalBlocked = 0
+    int signalDropped = 0
+    int peakRecent = 0
+    int peakMemos = 0
+    int peakWaits = 0
+    int signalHash = 0
+    int d1Mixed = 0
+    int d2Mixed = 0
+    int d3Mixed = 0
 
 // Numeric checksums for comparing the same prefix across display settings.
 chan_pressure_mix(int checksum, int value) =>
@@ -117,6 +133,56 @@ chan_pressure_levels(ChanPressureAudit audit, ChanRuntime state) =>
     audit.levelHash := hash
     true
 
+// Signal region (task 8.1): MACD prefix and per-layer signal budgets, plus an
+// incremental checksum over the append-only confirmed signals of each layer.
+chan_pressure_signal_layer(int checksum, ChanSignalLayer layer, int mixed) =>
+    int result = checksum
+    if layer.signals.size() > mixed
+        for i = mixed to layer.signals.size() - 1
+            ChanSignal signal = layer.signals.get(i)
+            int typeCode = signal.type == "first" ? 1 : signal.type == "second" ? 2 : signal.type == "third" ? 3 : 4
+            result := chan_pressure_mix(result, typeCode)
+            result := chan_pressure_mix(result, signal.layer)
+            result := chan_pressure_mix(result, signal.side)
+            result := chan_pressure_mix(result, signal.priceTicks)
+            result := chan_pressure_mix(result, signal.occurredAt)
+            result := chan_pressure_mix(result, signal.confirmedAt)
+    [result, layer.signals.size()]
+
+chan_pressure_signals(ChanPressureAudit audit, ChanMacd macd, ChanSignalRuntime signals) =>
+    audit.signalBars += 1
+    if macd.times.size() > macd.capacity
+        runtime.error("P5000: MACD prefix exceeds its capacity")
+    int expected = math.max(0, math.min(macd.seen - macd.warmup, macd.capacity))
+    if macd.times.size() != expected
+        runtime.error("P5000: MACD prefix size disagrees with seen/warmup/capacity")
+    audit.macdPeak := math.max(audit.macdPeak, macd.times.size())
+    audit.macdDropped := macd.dropped
+    if signals.d1.signals.size() > signals.d1.signalLimit or signals.d2.signals.size() > signals.d2.signalLimit or signals.d3.signals.size() > signals.d3.signalLimit
+        runtime.error("P5000: signal layer exceeds its limit")
+    if signals.d1.count != signals.d1.signals.size() or signals.d2.count != signals.d2.signals.size() or signals.d3.count != signals.d3.signals.size()
+        runtime.error("P5000: signal count disagrees with retained signals")
+    if signals.d1.recent.size() > 6 or signals.d2.recent.size() > 6 or signals.d3.recent.size() > 6 or signals.d1.memos.size() > 8 or signals.d2.memos.size() > 8 or signals.d3.memos.size() > 8
+        runtime.error("P5000: signal working arrays exceed their budget")
+    if (signals.d1.blocked and signals.d1.signals.size() < signals.d1.signalLimit) or (signals.d2.blocked and signals.d2.signals.size() < signals.d2.signalLimit) or (signals.d3.blocked and signals.d3.signals.size() < signals.d3.signalLimit)
+        runtime.error("P5000: signal layer blocked below its limit")
+    audit.d1 := signals.d1.count
+    audit.d2 := signals.d2.count
+    audit.d3 := signals.d3.count
+    audit.signalBlocked := (signals.d1.blocked ? 1 : 0) + (signals.d2.blocked ? 1 : 0) + (signals.d3.blocked ? 1 : 0)
+    audit.signalDropped := signals.d1.dropped + signals.d2.dropped + signals.d3.dropped
+    audit.peakRecent := math.max(audit.peakRecent, math.max(signals.d1.recent.size(), math.max(signals.d2.recent.size(), signals.d3.recent.size())))
+    audit.peakMemos := math.max(audit.peakMemos, math.max(signals.d1.memos.size(), math.max(signals.d2.memos.size(), signals.d3.memos.size())))
+    audit.peakWaits := math.max(audit.peakWaits, math.max(signals.d1.waits.size(), math.max(signals.d2.waits.size(), signals.d3.waits.size())))
+    [h1, m1] = chan_pressure_signal_layer(audit.signalHash, signals.d1, audit.d1Mixed)
+    [h2, m2] = chan_pressure_signal_layer(h1, signals.d2, audit.d2Mixed)
+    [h3, m3] = chan_pressure_signal_layer(h2, signals.d3, audit.d3Mixed)
+    audit.signalHash := h3
+    audit.d1Mixed := m1
+    audit.d2Mixed := m2
+    audit.d3Mixed := m3
+    true
+
 chan_pressure_record(ChanPressureAudit audit, ChanRaw raw, ChanRuntimeFrame frame) =>
     ChanRuntime state = frame.committed
     ChanState morphology = state.morphology
@@ -176,7 +242,7 @@ var ChanPressureAudit pressure = ChanPressureAudit.new()
 `;
 
 const panel = String.raw`
-var table pressurePanel = table.new(position.bottom_right, 1, 11, bgcolor=color.rgb(22, 27, 34))
+var table pressurePanel = table.new(position.bottom_right, 1, 13, bgcolor=color.rgb(22, 27, 34))
 if barstate.islast
     int visibleLines = array.size(line.all)
     int visibleBoxes = array.size(box.all)
@@ -216,8 +282,11 @@ if barstate.islast
     table.cell(pressurePanel, 0, 7, "层峰值 走势成员/上层中枢历史/上层来源 " + str.tostring(pressure.peakMembers) + "/" + str.tostring(pressure.peakUpperHistory) + "/" + str.tostring(pressure.peakUpperSources), text_color=color.white)
     table.cell(pressurePanel, 0, 8, "状态 " + levelStatus, text_color=color.white)
     table.cell(pressurePanel, 0, 5, "图形 线/框/标签 " + str.tostring(visibleLines) + "/" + str.tostring(visibleBoxes) + "/" + str.tostring(visibleLabels) + " · 标签上限 " + str.tostring(drawings.maxLabels), text_color=color.white)
+    table.cell(pressurePanel, 0, 11, "MACD前缀 " + str.tostring(macd.times.size()) + "/" + str.tostring(macd.capacity) + " · 峰值 " + str.tostring(pressure.macdPeak) + " · 回收 " + str.tostring(pressure.macdDropped) + " · 信号校验 " + str.tostring(pressure.signalHash), text_color=color.white)
+    table.cell(pressurePanel, 0, 12, "背驰 D1/D2/D3 " + str.tostring(pressure.d1) + "/" + str.tostring(pressure.d2) + "/" + str.tostring(pressure.d3) + " · 受限 " + str.tostring(pressure.signalBlocked) + " · 丢弃 " + str.tostring(pressure.signalDropped) + " · 峰值 recent/memos/waits " + str.tostring(pressure.peakRecent) + "/" + str.tostring(pressure.peakMemos) + "/" + str.tostring(pressure.peakWaits) + " · 标记 买" + str.tostring(chan_draw_count(drawings, "label", "D-signal-buy")) + "/卖" + str.tostring(chan_draw_count(drawings, "label", "D-signal-sell")), text_color=color.white)
 `;
 
+export function buildPressureValidation() {
 const production = fs.readFileSync(new URL('chanlun_original.pine', root), 'utf8');
 const coreHash = sha(extractCore(production));
 let pine = production.replaceAll('\r\n', '\n');
@@ -226,16 +295,21 @@ const scheduler = '// ==================== Chart scheduling: no drawing decision
 pine = replaceOnce(pine, scheduler, recorder + '\n' + scheduler);
 const submit = '    if frame.submitted\n';
 pine = replaceOnce(pine, submit, submit + '        if pressure.count < 5000\n            chan_pressure_record(pressure, incoming, frame)\n');
+// After the D1..D3 steps of this bar, so the audit sees the signals this bar committed.
+const afterParts = '        if showStrokes and not na(committed.strokeEvent)\n';
+pine = replaceOnce(pine, afterParts, '        if pressure.signalBars < 5000\n            chan_pressure_signals(pressure, macd, signals)\n' + afterParts);
 pine += panel.replace('__CORE_TAG__', coreHash.slice(0, 8));
 if (production.includes('\r\n')) pine = pine.replaceAll('\n', '\r\n');
 assert.equal(extractCore(pine), extractCore(production));
 
 // The fixed-start variants pin the window to the default run's effective start
-// (2024-07-30 00:00 UTC on BTCUSDT 4h) so display and limit variants are compared
-// on the same first 5,000 bars even after a new bar opens.
+// (2024-08-31 04:00 UTC on BTCUSDT 4h as of 2026-12-12; the 00:00 value was one
+// bar early and shifted the level checksum, see validation.md 8.1) so display and
+// limit variants are compared on the same first 5,000 bars even after a new bar
+// opens. Re-pin when the recent window slides.
 const fixedWindow = [
     ['bool fixedStart = input.bool(false,', 'bool fixedStart = input.bool(true,'],
-    ['int requestedStart = input.time(1700000000000,', 'int requestedStart = input.time(1722297600000,']
+    ['int requestedStart = input.time(1700000000000,', 'int requestedStart = input.time(1725076800000,']
 ];
 const researchEdits = [
     ['input.string("普通", "视图"', 'input.string("研究", "视图"'],
@@ -249,7 +323,13 @@ const variants = {
     '-fixed': fixedWindow,
     '-fixed-research': [...fixedWindow, ...researchEdits],
     '-fixed-level1': [...fixedWindow, ['levelLimit = input.int(3,', 'levelLimit = input.int(1,']],
-    '-fixed-pending16': [...fixedWindow, ['segmentPendingLimit = input.int(64,', 'segmentPendingLimit = input.int(16,']]
+    '-fixed-pending16': [...fixedWindow, ['segmentPendingLimit = input.int(64,', 'segmentPendingLimit = input.int(16,']],
+    // Signals off: morphology checksums must equal the fixed baseline; MACD and D layers stay empty.
+    '-fixed-signals-off': [...fixedWindow, ['bool signalsOn = input.bool(true,', 'bool signalsOn = input.bool(false,']],
+    // Signal limit 2: D1 fills and blocks while morphology keeps advancing to 5000 (isolation).
+    '-fixed-signallimit2': [...fixedWindow, ['int signalLimit = 128', 'int signalLimit = 2']],
+    // MACD capacity 100: forces prefix recycling and area-unavailable paths under load.
+    '-fixed-macd100': [...fixedWindow, ['chan_macd_new(macdFast, macdSlow, macdSignal, fixedStart ? sampleLimit : 2 * initialBars)', 'chan_macd_new(macdFast, macdSlow, macdSignal, 100)']]
 };
 // Whole-history variant: lifts the 5,000-bar recording cap so higher layers can form on real data.
 const deepEdits = [
@@ -257,10 +337,11 @@ const deepEdits = [
     ['int requestedStart = input.time(1700000000000,', 'int requestedStart = input.time(1500000000000,'],
     ['int sampleLimit = input.int(20000,', 'int sampleLimit = input.int(100000,'],
     ['if pressure.count < 5000', 'if pressure.count < 100000'],
+    ['if pressure.signalBars < 5000', 'if pressure.signalBars < 100000'],
     ['pressure.count == 5000 ? "已记录 5000 根" : "接收 " + str.tostring(pressure.count) + "/5000"', '"接收 " + str.tostring(pressure.count) + " 根"']
 ];
 variants['-deep'] = deepEdits;
-const manifest = {coreHash, productionSha256:sha(production), samples:5000, scope:'K/F/P/S, L0, L1 centers, L1-L3 movements and L2/L3 centers', execution:'awaiting TradingView run', variants:{}};
+const manifest = {coreHash, productionSha256:sha(production), samples:5000, scope:'K/F/P/S, L0, L1 centers, L1-L3 movements and L2/L3 centers; MACD prefix and D1-D3 signal budgets, checksums and limit isolation', execution:'awaiting TradingView run', variants:{}};
 for (const [suffix, edits] of Object.entries(variants)) {
     let variant = pine;
     for (const [from, to] of edits) variant = replaceOnce(variant, from, to);
@@ -272,4 +353,9 @@ for (const [suffix, edits] of Object.entries(variants)) {
     if (suffix === '') {manifest.output = fileURLToPath(output); manifest.sha256 = sha(variant);}
 }
 fs.writeFileSync(new URL('tmp/chanlun/pressure-validation.pine.json', root), JSON.stringify(manifest, null, 2) + '\n');
-console.log(JSON.stringify(manifest, null, 2));
+return manifest;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+    console.log(JSON.stringify(buildPressureValidation(), null, 2));
+}

@@ -164,12 +164,16 @@ test('接入前后只新增顶层子块与候选句，既有报告和全部结�
   const background = fixture().background;
   const snapshot = () => JSON.stringify({ tree: E.serializeTree(tree), ranked: E.serializeRankedCounts(tree),
     parent: E.serializeMultiDegree(tree, '1d'), current: E.serializeCurrentWaveStructures(tree), inProgress: tree.inProgressStruct });
-  // 顶层读法只在 --verbose 下进 md，故两侧都按 verbose 渲染对比
+  // --verbose 下直接展开顶层读法（便于两侧归一化对比），默认 md 中顶层读法收进大级别推算过程二级折叠、且不含逐条顶层佐证
   const before = snapshot(), oldMd = E.renderMarkdownReport(meta, tree, null, { background, verbose: true });
   const topLevel = E.buildTopLevelReadings(background, tree.primary);
   const newMd = E.renderMarkdownReport(meta, tree, null, { background, topLevel, verbose: true });
   const plainMd = E.renderMarkdownReport(meta, tree, null, { background, topLevel });
-  assert.ok(!plainMd.includes('## 顶层读法') && !plainMd.includes('，顶层：'), '默认 md 不含顶层读法');
+  const bgFoldIdx = plainMd.indexOf('<details><summary>展开大级别推算过程（周/月线阶梯表、顶层读法）</summary>');
+  assert.ok(bgFoldIdx > 0, '默认 md 应把顶层读法收进大级别推算过程二级折叠');
+  assert.ok(!plainMd.slice(0, bgFoldIdx).includes('## 顶层读法'), '默认 md 折叠前可见区不含顶层读法');
+  assert.ok(plainMd.slice(bgFoldIdx).includes('## 顶层读法'), '默认 md 折叠块内应包含顶层读法');
+  assert.ok(!plainMd.includes('，顶层：'), '默认 md 不含逐条顶层佐证');
   assert.equal(snapshot(), before);
   const normalize = md => md.replace(/^- .*，顶层：.*\n/gm, '')
     .replace(/## 顶层读法（自价格 0，周线）[\s\S]*?(?=\n---\n)/, '').replace(/\n{3,}/g, '\n\n');

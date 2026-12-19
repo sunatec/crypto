@@ -265,3 +265,61 @@ test('书§4.8 单锯齿 b浪价格>0.86a 只是指引未命中，不是规则�
  assert.equal(guide.test(ctx([100,50,94,20],undefined,'down')).pass,false,'b/a=0.88 > 0.86 未命中');
  assert.equal(rule(E.buildZigzagManual,'zigzag.ratio.b-price-between-0.2a-and-a',ctx([100,50,94,20],undefined,'down')).pass,true);
 });
+
+test('楔形4浪路径检查：端点合法但中途OHLC跌破2浪终点须判违规',()=>{
+ const c=ctx([100,140,120,155,130,165]);
+ assert.equal(rule(E.buildDiagonalManual,'diagonal.pattern.wave4-not-retrace-100-of-3',c).pass,true);
+ c.candles[35].low=118; // 4浪中途刺破2浪终点120
+ const failed=rule(E.buildDiagonalManual,'diagonal.pattern.wave4-not-retrace-100-of-3',c);
+ assert.equal(failed.pass,false);assert.ok(failed.overshoot>0);
+});
+
+test('书§5.4 扩散/顺势平台形补齐子类指引，不再被基础版平台形白压',()=>{
+ // 典型扩散平台：a=100→80(20), b=80→104.72(24.72=1.236a), c=104.72→72.36(32.36=1.618a)
+ const expC=ctx([100,80,104.72,72.36],undefined,'down');
+ const sBase=E.scoreCandidate(expC,E.buildFlatManual('down'));
+ const sExp=E.scoreCandidate(expC,E.buildExpandedFlatManual('down'));
+ assert.equal(sExp.tier1,0);
+ assert.ok(sExp.hits.length>sBase.hits.length,'扩散平台形命中指引多于基础版');
+ // 典型顺势平台：a=100→80(20), b=80→104.72(24.72=1.236a), c=104.72→85(19.72≈0.99a，未破80但与a重叠)
+ const runC=ctx([100,80,104.72,85],undefined,'down');
+ const sRun=E.scoreCandidate(runC,E.buildRunningFlatManual('down'));
+ assert.equal(sRun.tier1,0);
+ assert.ok(sRun.hits.length>=2,'顺势平台形命中 b≈1.236a 与 c∈[0.618,1] 指引');
+});
+
+test('三重横向整理对称辅助条款：xx>1.5y 或 z时间>5y 记辅助不计硬违规',()=>{
+ // w:100→80(20), x:80→96(16), y:96→86(10), xx:86→105(19 > 1.5*10), z:105→70
+ const c=ctx([100,80,96,86,105,70],[0,10,20,30,40,100],'down');
+ const score=E.scoreCandidate(c,E.buildTripleSidewaysManual('down'));
+ assert.equal(score.tier1,0,'辅助条款不计硬违规');
+ assert.ok(score.auxFailed.some(f=>f.id==='sideways-triple.ratio.xx-le-1.5y-gross'));
+ assert.ok(score.auxFailed.some(f=>f.id==='sideways-triple.time.z-le-5y'));
+});
+
+test('扩散终结楔形扩张长度指引：3>1 且 5>3 命中',()=>{
+ const c=ctx([100,120,105,135,112,155]);
+ const score=E.scoreCandidate(c,E.buildExpandingEndingManual('up'));
+ assert.ok(score.hits.some(h=>h.id==='diagonal-expanding.guide.expanding-lengths'));
+});
+
+test('书§5.4.2/§5.4.3 扩散/顺势平台形：b内部反向破a终点拉大运行总量、但b终点未越过a起点须判违规',()=>{
+ // 下跌顺势平台反例（BTC 5m 44997.69→43104.66→44587.09→43420，b内下探42540.02使bM.gross=2047>aM.gross=1893）
+ const runDown=ctx([44997.69,43104.66,44587.09,43420],undefined,'down');
+ runDown.candles[15].low=42540.02;
+ assert.equal(rule(E.buildRunningFlatManual,'flat-running.ratio.b-gt-a',runDown).pass,true,'b 运行总量确大于 a');
+ const runDownFail=rule(E.buildRunningFlatManual,'flat-running.pattern.b-exceeds-a-start',runDown);
+ assert.equal(runDownFail.pass,false,'b 终点 44587.09 未越过 a 起点 44997.69');
+ assert.ok(runDownFail.overshoot>0);
+ // 下跌扩散平台反例：c 跌破 a 终点但 b 同样未越过 a 起点
+ const expDown=ctx([44997.69,43104.66,44587.09,42800],undefined,'down');
+ expDown.candles[15].low=42540.02;
+ assert.equal(rule(E.buildExpandedFlatManual,'flat-expanded.pattern.b-exceeds-a-start',expDown).pass,false);
+ // 上涨方向镜像：a=100→120，b内冲高125后回落到102（b.gross=23>20，但终点102未跌破a起点100）
+ const runUp=ctx([100,120,102,118],undefined,'up');
+ runUp.candles[15].high=125;
+ assert.equal(rule(E.buildRunningFlatManual,'flat-running.pattern.b-exceeds-a-start',runUp).pass,false);
+ const expUp=ctx([100,120,102,126],undefined,'up');
+ expUp.candles[15].high=125;
+ assert.equal(rule(E.buildExpandedFlatManual,'flat-expanded.pattern.b-exceeds-a-start',expUp).pass,false);
+});

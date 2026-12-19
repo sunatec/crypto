@@ -24,7 +24,7 @@ const first = (over = {}) => ({ type: 'first', side: -1, occurredAt: 100, priceT
 
 test('the Pine functions say what the model says', () => {
   const fn = diag.slice(diag.indexOf('chan_r_linked_signal('), diag.indexOf('chan_r_verdict_index('));
-  for (const part of ['candidate.type == "first"', 'candidate.dependencies.get(0) == lastCenter', 'candidate.side == -movement.direction', 'movement.centerIds.last()', 'linked.occurredAt == movement.endTime and linked.priceTicks == movement.endTicks ? "matched" : "offset"', 'else if owner.dropped > 0', 'verdict := "unknown"']) assert(fn.includes(part), part);
+  for (const part of ['candidate.type == "first"', 'candidate.dependencies.get(0) == lastCenter', 'candidate.side == -movement.direction', 'movement.centerIds.last()', 'linked.occurredAt == movement.endTime and linked.priceTicks == movement.endTicks ? "matched" : "offset"', 'else if owner.dropped > 0 or owner.blocked', 'verdict := "unknown"']) assert(fn.includes(part), part);
 });
 
 test('endpoint verdicts: matched, offset, none, unknown', () => {

@@ -356,13 +356,22 @@ test('BTC 全流程：进行腿细化归轴②、回撤目标位归轴③，去�
   assert.equal(nr.afterUpgrade.basis,'axis2');
   assert.equal(nr.retraceLevels[0].confluence[0].label,'(z) 主带');
   const meta={product:'BTC-USD',timeframe:'1d',startUtc:new Date().toISOString(),endUtc:new Date().toISOString(),generatedAtUtc:new Date().toISOString(),source:'fixture',sampleCount:candles.length,lastClose:80154.09};
-  // 默认 md：轴②只出「这段回调走完了吗」大白话，轴③条件目标一句话；全文在 verbose
+  // 默认 md：轴②先出「这段回调走完了吗」大白话，进行腿细化与条件目标的逐形态推算折叠在各自二级 <details> 内；verbose 直接展开
   const plain=E.renderMarkdownReport(meta,tree);
   const p2=plain.indexOf('# 轴②'),p3=plain.indexOf('# 轴③'),pLeg=plain.indexOf('## 这段回调走完了吗');
-  assert.ok(p2<pLeg&&pLeg<p3,'大白话细化在轴②内');
-  for(const s of ['## 进行腿细化','**身份对照**','**读法一','**两条 70% 线','§3.3','## 上表内部细化导读','**(z) 浪两条路**']) assert.ok(!plain.includes(s),`默认 md 不应含「${s}」`);
-  assert.match(plain.slice(pLeg,p3),/看这几条线：/);
+  const pbFoldIdx=plain.indexOf('<details><summary>展开进行腿细化与推算过程');
+  assert.ok(p2<pLeg&&pLeg<pbFoldIdx&&pbFoldIdx<p3,'大白话细化与推算折叠在轴②内');
+  const pbVisible=plain.slice(pLeg,pbFoldIdx);
+  const pbFolded=plain.slice(pbFoldIdx,p3);
+  for(const s of ['## 进行腿细化','**身份对照**','**读法一','**两条 70% 线','§3.3','见 `--verbose`']) assert.ok(!pbVisible.includes(s),`默认 md 折叠前不应含「${s}」`);
+  assert.match(pbVisible,/看这几条线：/);
+  assert.ok(pbFolded.includes('## 进行腿细化'),'进行腿细化应折叠在轴②二级 <details> 内');
+  assert.ok(!pbFolded.includes('约束出处'),'默认 md 折叠的进行腿细化不含书页约束出处');
+  assert.ok(!plain.includes('## 上表内部细化导读'),'内部导读仍只在 verbose');
   assert.ok(plain.indexOf('## 进行中腿的条件目标')>p3,'条件目标仍在轴③内');
+  const tgtFoldIdx=plain.indexOf('<details><summary>展开各形态倍数、指引线与失效价</summary>',p3);
+  assert.ok(tgtFoldIdx>p3,'条件目标逐形态推算应折叠在轴③二级 <details> 内');
+  assert.ok(plain.slice(tgtFoldIdx).includes('**(z) 浪两条路**'),'轴③折叠块内含逐形态条件目标');
   assert.match(plain,/\| [0-9.]+ \| [^|]*回调 70% 线（冲过则“横着走”成为可能）/,'70% 线进价位梯子');
   const md=E.renderMarkdownReport(meta,tree,null,{verbose:true});
   const i2=md.indexOf('# 轴②'),i3=md.indexOf('# 轴③'),iLeg=md.indexOf('## 进行腿细化'),iTgt=md.indexOf('## 进行中腿的条件目标');
@@ -371,7 +380,7 @@ test('BTC 全流程：进行腿细化归轴②、回撤目标位归轴③，去�
   assert.ok(!md.includes('当前高点回撤研判'));
   assert.match(md,/\| 1 \| 新上涨推动·浪②进行中\(转势\) \| 浪② \| 不得触及 57800\.19 \|/);
   assert.match(md,/读法一若为单锯齿：\(a\) 87395\.67→79220\.74 跌 8174\.93，是浪①（57800\.19→87395\.67，涨 29595\.48）的 0\.276 倍；常见 0\.31～0\.5 倍，对应 \(a\) 终点 78221\.07～72597\.93，现在跌得偏浅（指引）/);
-  assert.match(md,/\| 76090\.2 \| [^|]*回撤 0\.382（共振 \(z\) 主带）/,'回撤位与共振进价位梯子');
+  assert.match(md,/\| 76090\.2 \| [^|]*短线回调支撑（回吐 [^|]* 的 38\.2%；共振 \(z\) 主带）/,'回撤位与共振进价位梯子');
   assert.match(md,/已跌破升级线 [0-9.]+：前段上涨视为已走完（轴②各情景把它当作完整的首腿）；本回撤走完后：#1 新上涨推动·浪②进行中\(转势\) → 浪③/);
   assert.doesNotMatch(md,/按轴③主选（/);
   const seg=md.slice(iLeg,i3);
@@ -576,8 +585,548 @@ test('「这段回调走完了吗」大白话：无高一级读法 / 已跌破�
   const base={level:{extreme:{price:100,timestamp:0}},structureLow:{price:80,timestamp:86400},structureLine:80,axis2Roles:[],tf:'1d'};
   const simple=E.renderPullbackPlain(base,2);
   assert.match(simple,/## 这段回调走完了吗（100 → 80）/);
-  assert.match(simple,/守住 \*\*80\*\*：这段回调的结构没坏；跌破则回调还在继续。/);
+  assert.match(simple,/守住目前回调低点 \*\*80\*\*：短线暂未创新低，仍有止跌再攻的可能（站上 \*\*100\*\* 才算回调走完）；跌破则回调还在继续。/);
   const broken=E.renderPullbackPlain({...base,higherDegree:{state:'broken',aEnd:{price:80},newLow:{price:76},bounce:{price:90},line70:94,regularCap:100,xPct:0.5}},2);
   assert.match(broken,/已跌破此前低点 \*\*80\*\*，最新低 \*\*76\*\*：回调还没走完/);
   assert.doesNotMatch(broken,/看这几条线/);
+});
+
+test('轴② prior 为主树末浪内部枢轴时切为直接续跌模式、不借浪①、不给负投影、且不靠前腿抢第 1',()=>{
+  const prices=[90000,60000,65000,40000,48000,46000];
+  const fine=prices.map((price,i)=>pv(i*10,i%2===0?'H':'L',price));
+  const candles=Array.from({length:(prices.length-1)*10+1},(_,i)=>{const k=Math.min(Math.floor(i/10),prices.length-2),f=(i-k*10)/10,v=prices[k]+(prices[k+1]-prices[k])*f;return {index:i,timestamp:i*86400,open:v,close:v,high:v,low:v,volume:1};});
+  const spanLast=fine[3]; // 40000 L，prior=65000 在 primaryLastLegStart=90000 之后
+  const cws=E.buildCurrentWaveStructures(fine,spanLast,candles,{pricePrecision:2,primaryLastLegStart:fine[0]});
+  assert.equal(cws.leg1Char,null,'单腿两枢轴性格待明');
+  const ids=cws.structures.map(s=>s.id);
+  assert.ok(ids.indexOf('connector-bx')<ids.indexOf('cont-impulse-3'),'同分时 X/B 中继排在直接续跌之前');
+  assert.equal(cws.structures[0].id,'connector-bx');
+  const t1=cws.structures.find(s=>s.id==='cont-impulse-3');
+  assert.equal(t1.directContinuation,true);
+  assert.equal(t1.label,'直接续跌·反弹已见顶(末浪延伸)');
+  assert.deepEqual(t1.legs.map(l=>[l.name,l.from,l.to]),[['反弹',40000,48000],['续跌',48000,46000]]);
+  assert.equal(t1.invalidation.price,48000,'未越过末浪起点时，站上摆动高点即暂证伪直接续跌');
+  assert.equal(t1.tier1,0);
+  assert.ok(t1.projection.length===3 && t1.projection.every(p=>p.price>0 && p.log),'线性 1.618× 会跌成负价，自动切换正数对数投影');
+  const md=E.renderCurrentWaveStructures({currentWaveStructures:cws,pricePrecision:2},2,{lastClose:47000});
+  assert.match(md,/（对数）/);
+  assert.doesNotMatch(md,/(?:^|[\s|/])-\d/);
+
+  // 若反弹越过末浪起点 90000，则直接续跌情景淘汰，失效线锚在末浪起点
+  const fineBreach=[90000,60000,65000,40000,95000,80000].map((price,i)=>pv(i*10,i%2===0?'H':'L',price));
+  const cwsBreach=E.buildCurrentWaveStructures(fineBreach,fineBreach[3],candles,{pricePrecision:2,primaryLastLegStart:fineBreach[0]});
+  const t1Breach=cwsBreach.structures.find(s=>s.id==='cont-impulse-3');
+  assert.ok(t1Breach.tier1>=1);
+  assert.equal(t1Breach.invalidation.price,90000);
+
+  // 独立调用（无 primaryLastLegStart）：经典 3 腿模式保留 preSpan 标记，同分仍让中继排在前面
+  const cwsClassic=E.buildCurrentWaveStructures(fine,spanLast,candles,{pricePrecision:2});
+  const t1Classic=cwsClassic.structures.find(s=>s.id==='cont-impulse-3');
+  assert.equal(t1Classic.legs[0].preSpan,true);
+  const classicIds=cwsClassic.structures.map(s=>s.id);
+  assert.ok(classicIds.indexOf('connector-bx')<classicIds.indexOf('cont-impulse-3'));
+});
+
+test('反弹确认表与回调大白话：续跌角色只标情景证伪、不混入回调走完与时间窗',()=>{
+  const rc={
+    tf:'1d',lastClose:47000,fib236:46500,
+    low:{price:46000,timestamp:10*86400},high:{price:48800,timestamp:5*86400},
+    lines:[{key:'origin',price:48800,crossed:false,timestamp:5*86400}],
+    gate:null,
+  };
+  const outClassic=E.renderReboundConfirmation({reboundConfirmation:rc,axis2Roles:[
+    {id:'connector-bx',role:'zigzag-b',legCn:'b 腿'},
+    {id:'cont-impulse-3',role:'impulse-3',legCn:'浪③'},
+  ]},2);
+  assert.match(outClassic,/整段回调结束（b 腿 走完；浪③ 情景证伪）/);
+  assert.match(outClassic,/（同时证伪 浪③ 情景）/);
+  assert.doesNotMatch(outClassic,/浪③ 走完/);
+
+  const outDirect=E.renderReboundConfirmation({reboundConfirmation:rc,axis2Roles:[
+    {id:'connector-bx',role:'zigzag-b',legCn:'b 腿'},
+    {id:'cont-impulse-3',role:'continuation',legCn:'续跌腿'},
+  ]},2);
+  assert.match(outDirect,/整段回调结束（b 腿 走完；续跌腿 情景证伪）/);
+
+  const plain=E.renderPullbackPlain({
+    tf:'1d',structureLine:46000,level:{extreme:{price:48800,timestamp:5*86400}},structureLow:{price:46000,timestamp:10*86400},
+    higherDegree:{state:'below',aEnd:{price:46000,timestamp:10*86400},extreme:{price:48800,timestamp:5*86400},bounce:{price:47000,timestamp:12*86400},line70:47960,regularCap:48800,xPct:0.35},
+    completedReading:{nextLegs:[{nextLeg:'c 腿'}],fiveWaveRisk:false},
+    axis2Roles:[
+      {id:'connector-bx',role:'zigzag-b',legCn:'b 腿',time:{ratio:1,typical:{mults:[0.618,1.618],from:10*86400,to:15*86400}}},
+      {id:'reverse-impulse-2',role:'impulse-2',legCn:'浪②',time:{ratio:1,typical:null}},
+      {id:'cont-impulse-3',role:'continuation',legCn:'续跌腿',time:null},
+    ],
+  },2);
+  assert.match(plain,/就是 b 腿 \/ 浪② 的低点/);
+  assert.match(plain,/浪② 没有常见时间窗/);
+  assert.doesNotMatch(plain,/续跌腿|浪③/);
+});
+
+test('极值起步段日线枢轴不足时自动下钻 4h→1h：拆解内部五浪/三波并保留进 serializeInProgress',async()=>{
+  const t0=1796428800; // 2026-12-05 00:00 UTC
+  const waypoints=[[0,41500],[2,40000],[6,44000],[9,42000],[15,48000],[18,45500],[23,49000],[26,47200]];
+  const hourly=[];
+  for(let h=0;h<=26;h++){
+    let p=waypoints[0][1];
+    for(let k=0;k<waypoints.length-1;k++){
+      const [h0,p0]=waypoints[k],[h1,p1]=waypoints[k+1];
+      if(h>=h0 && h<=h1){ p=p0+(p1-p0)*(h-h0)/(h1-h0); break; }
+    }
+    hourly.push({timestamp:t0+h*3600,open:p,high:p,low:p,close:p,volume:100});
+  }
+  const candles1h=hourly.map((c,i)=>({...c,index:i}));
+  const fine1h=E.anchorBoundaryExtremes(candles1h,E.detectPivots(candles1h,1,{}));
+  const sub=E.analyzeSwingSubDegree(fine1h,candles1h,true,'1h');
+  assert.ok(sub && sub.from.price===40000 && sub.to.price===49000,'sliceSwingSpan 应精准剥出 40000→49000 起步段');
+  assert.ok(sub.driving.length>=1 && sub.driving[0].tier1===0,'应识别出合规 5 浪推动候选');
+  assert.deepEqual(sub.driving[0].legLabels,['1','2','3','4','5']);
+  assert.ok(['driving','both'].includes(sub.verdict));
+
+  let calls=0;
+  const skipTree={inProgressStruct:{structUp:true,swingChar:'corrective',rallyStart:{timestamp:t0},swingExtreme:{timestamp:t0+86400}}};
+  assert.equal(await E.enrichCurrentSwing(skipTree,{product:'BTC-USD',mainTf:'1d'},async()=>{calls++;return hourly;}),null);
+  assert.equal(calls,0,'swingChar 已知时不触发网络下钻');
+
+  const fetchCalls=[];
+  const tree={inProgressStruct:{structUp:true,swingChar:null,rallyStart:{price:40000,timestamp:t0},swingExtreme:{price:49000,timestamp:t0}}};
+  const res=await E.enrichCurrentSwing(tree,{product:'BTC-USD',mainTf:'1d',endTs:t0+2*86400},async(_prod,gran,s,e)=>{
+    fetchCalls.push({gran,s:Math.floor(s.getTime()/1000),e:Math.floor(e.getTime()/1000)});
+    return hourly;
+  });
+  assert.ok(res && res.tf==='1h','4h 枢轴不足 6 个时步降下钻到 1h');
+  assert.equal(fetchCalls.length,2,'先查 4h 再查 1h');
+  assert.equal(fetchCalls[0].e-fetchCalls[0].s,86400,'日线摆动极值窗向后延展 1 根日线宽度');
+  assert.equal(tree.inProgressStruct.swingSubDegree,res);
+  const ser=E.serializeInProgress(tree.inProgressStruct);
+  assert.deepEqual(ser.swingSubDegree,res);
+});
+
+test('renderSwingSubDegree 与 renderMarkdownReport：内部浪型归入轴②且无调试字段，无轴②表时仍独立成轴②',()=>{
+  const t0=1796428800;
+  const sub={
+    tf:'1h',drilled:true,structUp:true,
+    from:{price:40000,timestamp:t0,type:'L'},to:{price:49000,timestamp:t0+23*3600,type:'H'},
+    pivotCount:6,verdict:'both',
+    driving:[{klass:'driving',patternId:'impulse-strict',label:'推动浪（标准 Impulse）',legLabels:['1','2','3','4','5'],points:[40000,44000,42000,48000,45500,49000].map((price,i)=>({price,timestamp:t0+i*3600})),tier1:0}],
+    corrective:[{klass:'corrective',patternId:'zigzag-double',label:'双锯齿（Double Zigzag w-x-y）',legLabels:['w','x','y'],points:[40000,48000,45500,49000].map((price,i)=>({price,timestamp:t0+i*7200})),tier1:0}],
+  };
+  const mdSub=E.renderSwingSubDegree(sub,2);
+  assert.match(mdSub,/## 从最低点反弹的内部浪型（40000 → 49000，下钻 1h）/);
+  assert.match(mdSub,/\(1\) 40000→44000/);
+  assert.match(mdSub,/\(w\) 40000→48000/);
+  assert.match(mdSub,/五浪与三波两种读法目前都合规/);
+  for(const bad of ['impulse-strict','zigzag-double','越界0.','规则树与打分','约束出处']) assert.ok(!mdSub.includes(bad));
+
+  const meta={product:'BTC-USD',timeframe:'1d',startUtc:new Date(t0*1000).toISOString(),endUtc:new Date((t0+86400)*1000).toISOString(),generatedAtUtc:new Date((t0+86400)*1000).toISOString(),source:'fixture',sampleCount:10,lastClose:47200,pricePrecision:2,rangeHigh:60000,rangeLow:40000};
+  const p0={index:0,type:'H',price:60000,timestamp:t0-86400},p1={index:1,type:'L',price:40000,timestamp:t0};
+  const pbNarr={tf:'1d',level:{extreme:{price:49000,timestamp:t0}},structureLow:{price:46000,timestamp:t0+86400},structureLine:46000,axis2Roles:[]};
+  const baseTree={
+    isLeaf:false,pricePrecision:2,
+    primary:{klass:'corrective',direction:'down',patternId:'zigzag',manual:{label:'单锯齿'},points:[p0,p1],score:{tier1:0,tier2:0,tier3:0,tier4:0,auxiliary:0},evidence:[]},
+    alternates:[],
+    inProgressStruct:{structUp:true,swingChar:null,swingExtreme:{price:49000,type:'H',timestamp:t0},invalidation:40000,swingSubDegree:sub,pullback:{from:{price:49000},to:{price:46000},fibTargets:[],narrative:pbNarr}},
+    currentWaveStructures:{spanLast:40000,ext:49000,now:46000,leg1Char:null,rallyStart:{price:40000,type:'L',timestamp:t0},swingExtreme:{price:49000,type:'H',timestamp:t0},structures:[{id:'connector-bx',label:'X连接浪/B·中继(先上后跌)',tendency:'中继',tier1:0,legs:[{name:'a',from:40000,to:49000,status:'完成'},{name:'b',from:49000,to:46000,status:'⏳进行中'},{name:'c',from:46000,to:null,status:'未走'}],currentWave:'b腿（进行中）',projection:[{mult:1,price:55000}],invalidation:{price:40000,reason:'跌破 40000 则反弹结构坏'}}]},
+    assessment:{topLabel:'单锯齿',topStart:p0,topEnd:p1,isMotive:false,structDir:'down',bigTrend:'down',currentDir:'up',roleChar:null,invalidation:40000,primary:'down',bounceHyp:E.bounceHypotheses([p0,p1],null,49000)},
+  };
+  const fullMd=E.renderMarkdownReport(meta,baseTree);
+  const iAxis2=fullMd.indexOf('# 轴②'),iSub=fullMd.indexOf('## 从最低点反弹的内部浪型'),iPb=fullMd.indexOf('## 这段回调走完了吗');
+  assert.ok(iAxis2>0 && iAxis2<iSub && iSub<iPb,'内部浪型应放在轴②表之后、回调细化之前');
+
+  const noCwsTree={...baseTree,currentWaveStructures:null};
+  const soloMd=E.renderMarkdownReport(meta,noCwsTree);
+  assert.match(soloMd,/技术细节（轴①②③）/);
+  assert.match(soloMd,/# 轴② 当前反弹是什么结构/);
+  assert.match(soloMd,/## 从最低点反弹的内部浪型/);
+});
+
+test('syncPullbackExtremeToCws：下钻更深回撤真低点同步回写轴②腿终点与下一腿投影，浅极值不覆盖',()=>{
+  const t0=1796428800,tExt=1796601600,tLow4h=1796644800,tLow1d=1796688000;
+  const cws={
+    spanLast:40832.87,ext:48766.96,now:46191.05,leg1Char:null,
+    rallyStart:{price:40832.87,type:'L',timestamp:t0},
+    swingExtreme:{price:48766.96,type:'H',timestamp:tExt},
+    pullbackExtreme:{price:46191.05,type:'L',timestamp:tLow1d},
+    lastPivot:{price:46191.05,type:'L',timestamp:tLow1d},
+    structures:[
+      {id:'connector-bx',label:'X连接浪/B·中继(先上后跌)',tendency:'中继',tier1:0,
+        legs:[{name:'a',from:40832.87,to:48766.96,status:'完成'},{name:'b',from:48766.96,to:46191.05,status:'⏳进行中'},{name:'c',from:46191.05,to:null,status:'未走'}],
+        currentWave:'b腿（进行中），之后 c 腿反弹',
+        projection:[{mult:0.618,price:51094.32},{mult:1,price:54125.14}],
+        invalidation:{price:40832.87,reason:'跌破 40832.87 则反弹结构坏'}},
+      {id:'reverse-impulse-2',label:'新上涨推动·浪②进行中(转势)',tendency:'看多',tier1:0,
+        legs:[{name:'①',from:40832.87,to:48766.96,status:'完成'},{name:'②',from:48766.96,to:46191.05,status:'⏳进行中'},{name:'③',from:46191.05,to:null,status:'未走'}],
+        currentWave:'浪②（进行中），之后 浪③',
+        projection:[{mult:1,price:54125.14},{mult:1.618,price:59028.41}],
+        invalidation:{price:40832.87,reason:'浪②不得回撤超浪①100%（跌破 40832.87）'}},
+      {id:'cont-impulse-3',directContinuation:true,label:'直接续跌·反弹已见顶(末浪延伸)',tendency:'看跌',tier1:0,
+        legs:[{name:'反弹',from:40832.87,to:48766.96,status:'完成'},{name:'续跌',from:48766.96,to:46191.05,status:'⏳进行中'}],
+        currentWave:'续跌（进行中）',
+        projection:[{mult:0.618,price:30445.01,log:true}],
+        invalidation:{price:48766.96,reason:'站上 48766.96 则反弹未见顶、直接续跌暂证伪'}},
+    ],
+  };
+  assert.equal(E.syncPullbackExtremeToCws(cws,{price:46066.66,timestamp:tLow4h,tf:'4h'},{structUp:true}),true);
+  assert.deepEqual(cws.pullbackExtreme,{price:46066.66,type:'L',timestamp:tLow4h,tf:'4h'});
+  const amp1=48766.96-40832.87;
+  const bx=cws.structures[0],r2=cws.structures[1],cont=cws.structures[2];
+  assert.deepEqual(bx.legs.map(l=>[l.from,l.to]),[[40832.87,48766.96],[48766.96,46066.66],[46066.66,null]]);
+  assert.deepEqual(bx.projection.map(p=>+p.price.toFixed(2)),[+(46066.66+0.618*amp1).toFixed(2),+(46066.66+amp1).toFixed(2)]);
+  assert.deepEqual(r2.legs.map(l=>[l.from,l.to]),[[40832.87,48766.96],[48766.96,46066.66],[46066.66,null]]);
+  assert.deepEqual(r2.projection.map(p=>+p.price.toFixed(2)),[+(46066.66+amp1).toFixed(2),+(46066.66+1.618*amp1).toFixed(2)]);
+  assert.equal(cont.legs[1].to,46066.66);
+  assert.equal(cont.projection[0].price,30445.01,'直接续跌投影仍锚定反弹高点');
+
+  const md=E.renderCurrentWaveStructures({currentWaveStructures:cws,pricePrecision:2},2,{timeframe:'1d',lastClose:48227.28});
+  assert.match(md,/46066\.66（回撤低点 @ [^，）]+，4h）\*\*；最近低点 46191\.05 @ 2026-12-08/);
+  assert.match(md,/b:48766\.96→46066\.66⏳\(进行中\) c:46066\.66→\?…\(未走\)/);
+
+  assert.equal(E.syncPullbackExtremeToCws(cws,{price:46500,timestamp:tLow4h,tf:'4h'},{structUp:true}),false,'浅极值不覆盖真低点');
+  assert.equal(cws.pullbackExtreme.price,46066.66);
+});
+
+test('通用 decompose 根因修复：analyzeSwingSubDegree 延伸至最新枢轴并标 provisional，由通用引擎原生拆出在建 5 浪推动',()=>{
+  assert.equal(E.findFormingFiveWave,undefined,'已移除刻意拼凑的 findFormingFiveWave');
+  const t0=1796428800;
+  // 浪1(40832.87→44997.69) 浪2(→42540.02) 浪3内含子浪(→47314.31→45552.11→48766.96) 浪4横盘(→46066.66→48266.67→46191.05) 浪5进行中(→48576.77)
+  const waypoints=[[0,40832.87],[4,44997.69],[10,42540.02],[20,47314.31],[26,45552.11],[34,48766.96],[39,46066.66],[45,48266.67],[52,46191.05],[60,48576.77]];
+  const candles=[];
+  for(let h=0;h<=60;h++){
+    let p=waypoints[0][1];
+    for(let k=0;k<waypoints.length-1;k++){
+      const [h0,p0]=waypoints[k],[h1,p1]=waypoints[k+1];
+      if(h>=h0 && h<=h1){ p=p0+(p1-p0)*(h-h0)/(h1-h0); break; }
+    }
+    candles.push({index:h,timestamp:t0+h*3600,open:p,high:p,low:p,close:p,volume:100});
+  }
+  const fine=E.anchorBoundaryExtremes(candles,E.detectPivots(candles,1,{}));
+
+  // analyzeSwingSubDegree 直接延伸至最新异型枢轴并标 provisional: true，通用 decompose 自动拆出 5 浪推动（含 48766.96 为浪③）
+  const sub=E.analyzeSwingSubDegree(fine,candles,true,'1h');
+  assert.ok(sub && sub.finalProvisional===true && sub.to.price===48576.77);
+  assert.ok(sub.driving.some(d=>d.patternId==='impulse-strict' && d.tier1===0),'通用引擎应原生拆出零违规推动浪');
+  const imp=sub.driving.find(d=>d.patternId==='impulse-strict' && d.points[3].price===48766.96);
+  assert.ok(imp,'应跳过浪③内部 47314/45552 选出 48766.96 为浪③');
+  const md=E.renderSwingSubDegree(sub,2);
+  assert.match(md,/⏳\(进行中\)/);
+  assert.doesNotMatch(md,/专章待补/);
+});
+
+test('衰竭5浪/非极值正统终点降权：同等合规下正常极值优先，仅无零违规正常极值时衰竭读法胜出',()=>{
+  const normal={severe:0,tier1:0,tier2:0,pendingRatio:0,incompleteness:0,truncated:0,nonExtremeEnd:0,complexity:1,tier3:-1,auxiliary:0,tier4:0};
+  const trunc5MoreGuide={...normal,truncated:1,nonExtremeEnd:1,tier3:-5};
+  assert.ok(E.compareCandidates(normal,trunc5MoreGuide)<0,'正常极值读法优先于衰竭5浪/非极值正统终点（即使后者指引命中更多）');
+
+  const dirtyNormal={...normal,tier1:1,tier2:0.2};
+  const cleanTrunc={...normal,truncated:1,nonExtremeEnd:1};
+  assert.ok(E.compareCandidates(cleanTrunc,dirtyNormal)<0,'正常极值存在违规时，零违规衰竭读法仍胜出');
+});
+
+test('renderRankedCounts：非极值正统终点/衰竭5浪不误报「末点位于全局极值」',()=>{
+  const pts=[
+    pv(0,'H',126199.63),
+    pv(5,'L',60000),
+    pv(10,'H',87395.67),
+    pv(20,'L',40832.87),
+    pv(25,'H',51100.24),
+    pv(30,'L',42507),
+  ];
+  const cand={
+    patternId:'impulse-strict',
+    klass:'driving',
+    direction:'down',
+    manual:{label:'推动浪（标准 Impulse）',legs:['1','2','3','4','5']},
+    points:pts,
+    children:[],
+    truncated:true,
+    orthodoxNonExtreme:true,
+    innerExtreme:40832.87,
+    score:{tier1:0,tier2:0,tier3:-1,incompleteness:0,nonExtremeEnd:1,truncated:1,complexity:1,auxiliary:0,tier4:0,verificationStatus:'verified'},
+  };
+  const md=E.renderRankedCounts({isLeaf:false,pricePrecision:2,primary:cand,alternates:[]},2);
+  assert.doesNotMatch(md,/末点位于全局极值 \*\*42507\*\*/);
+  assert.match(md,/⏳ 暂定结构（末浪衰竭，正统终点 \*\*42507\*\*，未越过极值 \*\*40832\.87\*\*）；若跌破 \*\*42507\*\* 须重评，跌破 \*\*40832\.87\*\* 则末浪可能延伸、见框架B 读法/);
+});
+
+test('buildCounterTrendFrameworkB：同形变体不再挤掉零违规三锯齿，且各候选按自身终点独立算拐点与投影',()=>{
+  const p={
+    patternId:'impulse-strict',
+    klass:'driving',
+    direction:'down',
+    manual:{label:'推动浪（标准 Impulse）',legs:['1','2','3','4','5']},
+    points:[pv(0,'H',126199.63),pv(5,'L',60000),pv(10,'H',87395.67),pv(20,'L',40832.87),pv(25,'H',51100.24),pv(30,'L',42507)],
+    children:[],
+    score:{tier1:0,tier2:0,incompleteness:0,complexity:1,verificationStatus:'verified'},
+  };
+  const dupImp={...p,points:[pv(0,'H',126199.63),pv(5,'L',57800.19),pv(10,'H',87395.67),pv(20,'L',40832.87),pv(25,'H',51100.24),pv(30,'L',42507)]};
+  const zz={
+    patternId:'zigzag',
+    klass:'corrective',
+    direction:'down',
+    manual:{label:'单锯齿（Zigzag 5-3-5）',legs:['a','b','c']},
+    points:[pv(0,'H',126199.63),pv(5,'L',57800.19),pv(10,'H',87395.67),pv(20,'L',40832.87)],
+    children:[],
+    score:{tier1:0,tier2:0,incompleteness:0,complexity:1,verificationStatus:'verified'},
+  };
+  const dz={
+    patternId:'zigzag-double',
+    klass:'corrective',
+    direction:'down',
+    manual:{label:'双锯齿（Double Zigzag w-x-y）',legs:['w','x','y']},
+    points:[pv(0,'H',126199.63),pv(5,'L',57800.19),pv(10,'H',87395.67),pv(20,'L',40832.87)],
+    children:[],
+    score:{tier1:0,tier2:0,incompleteness:0,complexity:2,verificationStatus:'verified'},
+  };
+  const tz={
+    patternId:'zigzag-triple',
+    klass:'corrective',
+    direction:'down',
+    manual:{label:'三锯齿（Triple Zigzag w-x-y-xx-z）',legs:['w','x','y','xx','z']},
+    points:[pv(0,'H',126199.63),pv(2,'L',80600),pv(4,'H',97924.49),pv(6,'L',60000),pv(10,'H',87395.67),pv(20,'L',40832.87)],
+    children:[],
+    score:{tier1:0,tier2:0,incompleteness:0,complexity:3,verificationStatus:'verified'},
+  };
+  const fine=[
+    pv(0,'H',126199.63),pv(2,'L',80600),pv(4,'H',97924.49),pv(6,'L',60000),
+    pv(10,'H',87395.67),pv(20,'L',40832.87),pv(25,'H',51100.24),pv(30,'L',42507),
+    {...pv(32,'H',45363),provisional:true},
+  ];
+  const tree={primary:p,alternates:[dupImp,zz,dupImp,dz,tz]};
+  const b=E.buildCounterTrendFrameworkB(tree,fine,[]);
+  const pool=[b.primary,...(b.alternates||[])];
+  assert.ok(pool.some(c=>c.patternId==='zigzag-triple' && c.finalWaveInProgress),'零违规三锯齿应进入框架B候选池');
+
+  const bImp=pool.find(c=>c.patternId==='impulse-strict');
+  const bTz=pool.find(c=>c.patternId==='zigzag-triple');
+  assert.equal(bImp.retraceFrom.price,42507,'推动浪按自身末点 42507 算拐点');
+  assert.equal(bTz.retraceFrom.price,40832.87,'三锯齿按自身末点 40832.87 算拐点');
+  assert.ok(bImp.projection[0].price>bTz.projection[0].price && bImp.projection[0].price<42507,'各候选按各自终点与末腿独立算投影');
+});
+
+test('clipPartialTailCandle 与 clipHistoricalTailIfNeeded：历史盘中截断不泄漏未来极值',async ()=>{
+  const d0=Math.floor(Date.parse('2026-12-15T00:00:00Z')/1000);
+  const d1=d0+86400; // 2026-12-16 00:00Z (16:00+08:00 = d1+8*3600)
+  const endTs=d1+8*3600;
+  const daily=[
+    {timestamp:d0,open:44000,high:46185.45,low:43675,close:44500,volume:100},
+    // 真实已收盘日线混入了次日凌晨 02:15(d1+18h15m) 的低点 42507
+    {timestamp:d1,open:44500,high:45000,low:42507,close:44038.03,volume:500},
+  ];
+  const sub15m=[];
+  for(let ts=d1; ts<d1+86400; ts+=900){
+    const isFuture=ts>=endTs;
+    sub15m.push({
+      timestamp:ts,
+      open:44400,
+      high:ts===d1+3600?44650:44500,
+      low:isFuture?42507:(ts===d1+7200?43923.64:44100),
+      close:isFuture?44038.03:44247.45,
+      volume:10,
+    });
+  }
+  const clipped=E.clipPartialTailCandle(daily,{barSec:86400,endTs,finerCandles:sub15m,finerBarSec:900});
+  assert.equal(clipped.length,2);
+  assert.equal(clipped[1].low,43923.64,'截断后低点只取 endTs 前子柱极值，不泄漏未来 42507');
+  assert.equal(clipped[1].high,44650);
+  assert.equal(clipped[1].close,44247.45);
+  assert.equal(clipped[1].volume,320,'仅累加 00:00Z~08:00Z 共 32 根 15m 成交量');
+
+  // endTs === last.timestamp（0 秒已过）直接丢弃末柱
+  const exactZero=E.clipPartialTailCandle(daily,{barSec:86400,endTs:d1,finerCandles:sub15m,finerBarSec:900});
+  assert.equal(exactZero.length,1);
+  assert.equal(exactZero[0].timestamp,d0);
+
+  // 已完整收盘柱不触发 fetchFinerFn
+  let fetched=false;
+  const fullBar=await E.clipHistoricalTailIfNeeded(daily,{
+    barSec:86400,
+    endTs:d1+86400,
+    nowSec:d1+100000,
+    fetchFinerFn:async ()=>{ fetched=true; return []; },
+  });
+  assert.equal(fetched,false);
+  assert.equal(fullBar[1].low,42507);
+
+  // 实时 endTs >= nowSec - 60 不触发截断与请求
+  const liveBar=await E.clipHistoricalTailIfNeeded(daily,{
+    barSec:86400,
+    endTs,
+    nowSec:endTs+30,
+    fetchFinerFn:async ()=>{ fetched=true; return []; },
+  });
+  assert.equal(fetched,false);
+  assert.equal(liveBar[1].low,42507);
+
+  // 历史盘中触发 fetchFinerFn(900, ...) 合成尾柱
+  const histBar=await E.clipHistoricalTailIfNeeded(daily,{
+    barSec:86400,
+    endTs,
+    nowSec:d1+200000,
+    fetchFinerFn:async (gran)=>{
+      assert.equal(gran,900);
+      fetched=true;
+      return sub15m;
+    },
+  });
+  assert.equal(fetched,true);
+  assert.equal(histBar[1].low,43923.64);
+});
+
+test('renderBrief：极浅五浪首段（<25% 且未破前极值）给出两可克制提示，深回撤/已突破/双向均准确',()=>{
+  const buildBriefTree=(direction,swingPrice)=>{
+    const pts=direction==='down'
+      ? [pv(0,'H',126199.63),pv(10,'L',57800.19),pv(20,'H',87395.67),pv(30,'L',40832.87)]
+      : [pv(0,'L',40832.87),pv(10,'H',87395.67),pv(20,'L',57800.19),pv(30,'H',126199.63)];
+    const inv=pts[3].price;
+    const h=E.bounceHypotheses(pts,'driving',swingPrice);
+    h.lean='three';
+    return {
+      pricePrecision:2,
+      primary:{
+        patternId:'zigzag',
+        klass:'corrective',
+        direction,
+        manual:{label:'单锯齿（Zigzag 5-3-5）',legs:['a','b','c']},
+        points:pts,
+        children:[],
+        score:{tier1:0,tier2:0,incompleteness:0,complexity:1,verificationStatus:'verified'},
+      },
+      alternates:[],
+      assessment:{bounceHyp:h,invalidation:inv,structDir:direction,nearTerm:null},
+      inProgressStruct:{
+        structUp:direction==='down',
+        swingChar:'driving',
+        swingExtreme:{price:swingPrice,type:direction==='down'?'H':'L',timestamp:35*86400},
+        invalidation:inv,
+        pullback:null,
+      },
+    };
+  };
+
+  // 1) 熊市极浅五浪反弹（12% < 25%）：保留已经完成前缀，但明确提示 a 腿两可与突破 51100.24 确认
+  const shallowDown=buildBriefTree('down',51100.24);
+  const bShallow=E.renderBrief({product:'BTC-USD',timeframe:'1d',lastClose:44247.45},shallowDown,{withTitle:false});
+  assert.match(bShallow,/1\. 大局研判：[^\n]*为主选新推动浪之前的熊市调整，已经完成[^\n]*但当前反弹仅收复前段 12%，五浪首段亦可仅为调整 a 腿，转势待突破 51100\.24 确认/);
+  assert.doesNotMatch(bShallow,/大级别调整大概率未结束/);
+  assert.match(bShallow,/2\. 当前浪型：[^\n]*暂按大浪①（转势）与 X\/B 调整首段 a 腿（中继）两可观察（仅收复前段 12%，须突破 51100\.24 走主升方偏转势）/);
+  assert.match(bShallow,/站稳开启 3 浪主升，此前仍防仅属调整 a 腿/);
+  assert.match(bShallow,/按转势推动 3 浪试算，须先突破 51100\.24 确认，仅作参考阻力/);
+
+  // 2) 已突破首段极值或反弹深度 >=25%：正常按推动 3 浪输出
+  const bBroken=E.renderBrief({product:'BTC-USD',timeframe:'1d',lastClose:52000},shallowDown,{withTitle:false});
+  assert.match(bBroken,/2\. 当前浪型：[^\n]*主选为 推动 3 浪（转势）/);
+  assert.doesNotMatch(bBroken,/亦可仅为调整 a 腿/);
+
+  const deepDown=buildBriefTree('down',66500); // ~30% >= 25%
+  const bDeep=E.renderBrief({product:'BTC-USD',timeframe:'1d',lastClose:60000},deepDown,{withTitle:false});
+  assert.match(bDeep,/2\. 当前浪型：[^\n]*主选为 推动 3 浪（转势）/);
+  assert.doesNotMatch(bDeep,/亦可仅为调整 a 腿/);
+
+  // 3) 反向镜像（牛市见顶后极浅五浪回调 12%）
+  const shallowUp=buildBriefTree('up',115932.3);
+  const bUp=E.renderBrief({product:'BTC-USD',timeframe:'1d',lastClose:120000},shallowUp,{withTitle:false});
+  assert.match(bUp,/但当前回调仅回吐前段 12%，五浪首段亦可仅为调整 a 腿，转势待跌破 115932\.3 确认/);
+  assert.match(bUp,/暂按大浪①（转势）与 X\/B 调整首段 a 腿（中继）两可观察（仅回吐前段 12%，须跌破 115932\.3 走主跌方偏转势）/);
+  assert.match(bUp,/跌破开启 3 浪主跌，此前仍防仅属调整 a 腿/);
+  assert.match(bUp,/按转势推动 3 浪试算，须先跌破 115932\.3 确认，仅作参考支撑/);
+});
+
+test('provisional 右端微小尾点（回折 <15%）从简报、轴①、轴②、轴③中过滤，不误当结构高低点',()=>{
+  const baseTs=Date.parse('2026-12-17T10:00:00Z')/1000;
+  // 1) 下跌后反抽：51100.24 → 42507 → 45864.09（正式高点）→ 45692.81（provisional 边界低点，回折 5.1% < 15%）
+  const smallCandles=[
+    {index:0,timestamp:baseTs,open:51100.24,high:51100.24,low:50000,close:50200,volume:1},
+    {index:1,timestamp:baseTs+3600,open:50200,high:50300,low:42507,close:42800,volume:1},
+    {index:2,timestamp:baseTs+7200,open:42800,high:45864.09,low:42700,close:45800,volume:1},
+    {index:3,timestamp:baseTs+10800,open:45800,high:45820,low:45692.81,close:45788.93,volume:1},
+  ];
+  const smallFine=[
+    {index:0,type:'H',price:51100.24,timestamp:baseTs},
+    {index:1,type:'L',price:42507,timestamp:baseTs+3600},
+    {index:2,type:'H',price:45864.09,timestamp:baseTs+7200},
+    {index:3,type:'L',price:45692.81,timestamp:baseTs+10800,provisional:true,boundary:'end'},
+  ];
+  const cwsSmall=E.buildCurrentWaveStructures(smallFine,smallFine[0],smallCandles,{pricePrecision:2});
+  assert.equal(cwsSmall.pullbackExtreme.price,45864.09);
+  assert.equal(cwsSmall.lastPivot.provisional,true);
+  assert.deepEqual(Object.keys(cwsSmall.lastPivot),['price','type','timestamp'],'provisional 属性不可枚举，不破坏 schema');
+
+  const meta={product:'BTC-USD',timeframe:'1h',lastClose:45788.93,rangeHigh:51100.24,rangeLow:40832.87};
+  const leg0={name:'(W)',from:40832.87,to:51100.24,status:'已完成'};
+  const leg1={name:'(X)',from:51100.24,to:45692.81,status:'⏳(进行中)'};
+  const bh=E.bounceHypotheses([{price:40832.87},{price:51100.24}],'corrective',42507);
+  const ipsSmall={
+    structUp:false,
+    swingChar:'corrective',
+    swingExtreme:smallFine[1],
+    rallyStart:smallFine[0],
+    invalidation:51100.24,
+    pullback:{from:smallFine[1],to:smallFine[3],currentLegDir:'up',fibTargets:[]},
+  };
+  const treeSmall={
+    pricePrecision:2,
+    primary:{
+      framing:'A',patternId:'double-three',direction:'up',klass:'corrective',
+      manual:{label:'双重三（W-X-Y）',legs:['W','X','Y']},
+      points:[{price:40832.87,type:'L',timestamp:baseTs-3600},{price:51100.24,type:'H',timestamp:baseTs},{price:45692.81,type:'L',timestamp:baseTs+10800}],
+      legs:[leg0,leg1],
+      score:{verificationStatus:'pending',incompleteness:0.2},
+    },
+    alternates:[],
+    assessment:{bounceHyp:bh,invalidation:51100.24,structDir:'down',nearTerm:null},
+    inProgressStruct:ipsSmall,
+    currentWaveStructures:cwsSmall,
+  };
+
+  assert.equal(E.isNoiseProvisionalTail(cwsSmall,ipsSmall),true);
+  const ax2=E.renderCurrentWaveStructures(treeSmall,2,meta);
+  assert.match(ax2,/→ 45864\.09（最近高点 @ [^）]+）\*\*；现价 45788\.93/);
+  assert.doesNotMatch(ax2,/最近低点 45692\.81/);
+
+  const ax1=E.renderRankedCounts(treeSmall,2,[],meta);
+  assert.match(ax1,/→ 回撤中（未确认）：42507 → 最近高点 45864\.09 @ [^（]+（末腿上）/);
+  assert.doesNotMatch(ax1,/最近低点 45692\.81/);
+
+  const lv=E.collectPriceLevels(treeSmall,meta);
+  assert.equal(lv.some(x=>Math.abs(x.price-45692.81)<1e-6),false,'轴③价位表不应收入 provisional 噪音点');
+  const peLv=lv.find(x=>Math.abs(x.price-45864.09)<1e-6);
+  assert.ok(peLv && peLv.tags.includes('反抽高点'),'轴③价位表应收入已确认的反抽高点');
+
+  const brief=E.renderBrief(meta,treeSmall,{withTitle:false});
+  assert.match(brief,/目前处于回调\/震荡中（最近高点 45864\.09 @ [^，）]+，现 45788\.93）/);
+  assert.doesNotMatch(brief,/最近低点 45692\.81/);
+
+  // 2) 上涨后回撤镜像：100 → 140 → 120（正式低点）→ 122（provisional 边界高点，回折 10% < 15%）
+  const upCandles=[
+    {index:0,timestamp:baseTs,open:100,high:102,low:100,close:101,volume:1},
+    {index:1,timestamp:baseTs+3600,open:101,high:140,low:101,close:139,volume:1},
+    {index:2,timestamp:baseTs+7200,open:139,high:139,low:120,close:121,volume:1},
+    {index:3,timestamp:baseTs+10800,open:121,high:122,low:120.5,close:121.2,volume:1},
+  ];
+  const upFine=[
+    {index:0,type:'L',price:100,timestamp:baseTs},
+    {index:1,type:'H',price:140,timestamp:baseTs+3600},
+    {index:2,type:'L',price:120,timestamp:baseTs+7200},
+    {index:3,type:'H',price:122,timestamp:baseTs+10800,provisional:true,boundary:'end'},
+  ];
+  const cwsUp=E.buildCurrentWaveStructures(upFine,upFine[0],upCandles,{pricePrecision:2});
+  const ipsUp={structUp:true,swingExtreme:upFine[1],invalidation:100,pullback:{from:upFine[1],to:upFine[3],currentLegDir:'down',fibTargets:[]}};
+  assert.equal(E.isNoiseProvisionalTail(cwsUp,ipsUp),true);
+  const lvUp=E.collectPriceLevels({pricePrecision:2,assessment:{structDir:'up',invalidation:100},inProgressStruct:ipsUp,currentWaveStructures:cwsUp},{lastClose:121.2});
+  assert.equal(lvUp.some(x=>Math.abs(x.price-122)<1e-6),false);
+  assert.ok(lvUp.some(x=>Math.abs(x.price-120)<1e-6 && x.tags.includes('回撤低点')));
+
+  // 3) 反例：大幅 provisional 折返（45864.09 → 45000，回折 25.7% >= 15%）与非 provisional 已确认小枢轴均保留
+  const bigProvCandles=[...smallCandles.slice(0,3),{index:3,timestamp:baseTs+10800,open:45800,high:45820,low:45000,close:45100,volume:1}];
+  const bigProvFine=[...smallFine.slice(0,3),{index:3,type:'L',price:45000,timestamp:baseTs+10800,provisional:true,boundary:'end'}];
+  const cwsBig=E.buildCurrentWaveStructures(bigProvFine,bigProvFine[0],bigProvCandles,{pricePrecision:2});
+  assert.equal(E.isNoiseProvisionalTail(cwsBig,{pullback:{to:bigProvFine[3]}}),false);
+  const ax2Big=E.renderCurrentWaveStructures({currentWaveStructures:cwsBig,pricePrecision:2},2,{...meta,lastClose:45100});
+  assert.match(ax2Big,/45864\.09（回撤高点 @ [^）]+）\*\*；最近低点 45000/);
+
+  const confirmedFine=[...smallFine.slice(0,3),{index:3,type:'L',price:45692.81,timestamp:baseTs+10800}];
+  const cwsConf=E.buildCurrentWaveStructures(confirmedFine,confirmedFine[0],smallCandles,{pricePrecision:2});
+  assert.equal(E.isNoiseProvisionalTail(cwsConf,{pullback:{to:confirmedFine[3]}}),false);
+  const lvConf=E.collectPriceLevels({pricePrecision:2,assessment:{structDir:'down',invalidation:51100.24},inProgressStruct:{...ipsSmall,pullback:{from:smallFine[1],to:confirmedFine[3],currentLegDir:'up',fibTargets:[]}},currentWaveStructures:cwsConf},meta);
+  assert.ok(lvConf.some(x=>Math.abs(x.price-45692.81)<1e-6 && x.tags.includes('最近低点')));
 });

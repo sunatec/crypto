@@ -2,7 +2,7 @@
 indicator("缠论背驰层共享验证", overlay=false)
 // CORE units (verbatim subset) SHA-256: 7034772ef7787c19cda20f625b324acf46f2d91731970ac2547505694c9d13d5
 // SIGNALS section SHA-256: f5869e11d7ccf2784cf9c66019167facfe4bf15c261020f22db3a422a8f0b178
-// DIVERGENCE section SHA-256: 89ebf4da55d2375b03948f98cb8691a1c6c0d27a5f3f477bfc4f31ea5f903d04
+// DIVERGENCE section SHA-256: 3c83d1362480e24f796c2144eb5644bf3f6d944fbc692ad8be5fe49413e65446
 // Generated from the independent signal samples. Run in TradingView; generation is not a test pass.
 // Shared contracts for later modules. An absent proof is represented by na,
 // never by an invented completed structure. These types do not produce signals.
@@ -905,6 +905,7 @@ type ChanSignalLayer
     int count = 0
     int dropped = 0
     int signalLimit = 128
+    bool blocked = false
     array<ChanComponent> recent
     array<ChanSignalMemo> memos
     array<ChanSignalWait> waits
@@ -991,14 +992,19 @@ chan_signal_wset(ChanCenterState centers, ChanMovementState movements) =>
     result
 
 // Appends a confirmed signal: only ever added to, never changed afterwards.
+// At the layer limit the new signal is refused and this layer stops confirming.
+// Already confirmed signals stay; morphology is not touched here.
 chan_signal_emit(ChanSignalLayer state, ChanSignal signal) =>
-    state.signals.push(signal)
-    if state.signals.size() > state.signalLimit
-        state.signals.shift()
+    bool accepted = false
+    if not state.blocked and state.signals.size() < state.signalLimit
+        state.signals.push(signal)
+        state.events.push(signal)
+        state.count += 1
+        accepted := true
+    else
+        state.blocked := true
         state.dropped += 1
-    state.events.push(signal)
-    state.count += 1
-    true
+    accepted
 
 // D-001/M-003 hard conditions in a fixed order: new extreme, then areas available, then C smaller than A.
 chan_signal_decide(ChanSignalLayer state, ChanSignalMemo memo, string type, string ruleId, ChanComparison comparison, array<string> dependencies, ChanComponent c, int d) =>
@@ -1011,12 +1017,12 @@ chan_signal_decide(ChanSignalLayer state, ChanSignalMemo memo, string type, stri
         reason := "area-not-smaller"
     if reason == ""
         ChanSignal signal = ChanSignal.new(state.contextId + "/L" + str.tostring(state.layer) + "/" + type + "/" + c.id, type, state.layer, d == 1 ? -1 : 1, c.realEndTicks, c.realEndTime, c.confirmedAt, dependencies, comparison, ruleId)
-        chan_signal_emit(state, signal)
-        if type == "first"
-            memo.firstDone := true
-            state.waits.push(ChanSignalWait.new(signal.id, c.id, d, c.realEndTicks))
-        else
-            memo.consolidationDone := true
+        if chan_signal_emit(state, signal)
+            if type == "first"
+                memo.firstDone := true
+                state.waits.push(ChanSignalWait.new(signal.id, c.id, d, c.realEndTicks))
+            else
+                memo.consolidationDone := true
     else
         state.notes.push(ChanSignalNote.new(type, reason, comparison, dependencies))
     true
@@ -1086,7 +1092,7 @@ chan_signal_third(ChanSignalLayer state, ChanCenter closed, ChanComponent ret) =
 // One confirmed part of this layer, after the layer's Z and R have consumed it.
 chan_signal_layer_step(ChanSignalLayer source, ChanCenterState centers, ChanMovementState movements, ChanComponent component, ChanMacd macd) =>
     ChanSignalLayer state = chan_signal_layer_clone(source)
-    if component.ordinal > source.lastOrdinal
+    if component.ordinal > source.lastOrdinal and not source.blocked
         state.lastOrdinal := component.ordinal
         state.recent.push(component)
         if state.recent.size() > 6

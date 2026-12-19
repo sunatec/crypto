@@ -1,41 +1,56 @@
 {
   "coreHash": "7bea4f3a789c862e6beaa3ea2f21e60843f21b52c13cc4e7f9a7db61ba5479d0",
-  "productionSha256": "8d3b7e4ec761e49c91bbacad93a4e826f96da835d047710f58578eaa4bba0975",
+  "productionSha256": "3f2bd7e1d33a36ab23f5589b545c79dbaa542e169eb311506e418e73c5a862df",
   "samples": 5000,
-  "scope": "K/F/P/S, L0, L1 centers, L1-L3 movements and L2/L3 centers",
+  "scope": "K/F/P/S, L0, L1 centers, L1-L3 movements and L2/L3 centers; MACD prefix and D1-D3 signal budgets, checksums and limit isolation",
   "execution": "awaiting TradingView run",
   "variants": {
     "-default": {
       "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/pressure-validation.pine",
-      "sha256": "7a9bb79fe2bbf59054db57f09a186128b99b557fef921fe0c0afa66e529d23bd",
-      "bytes": 146846
+      "sha256": "cae09dbeeb7d2c46696104d63e80c07230894b8a5845401ef65d56d57a283de0",
+      "bytes": 198563
     },
     "-fixed": {
       "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/pressure-validation-fixed.pine",
-      "sha256": "3de61a8f62b1ce8f14d9497a33de83f8163345b7450cacf5bfeb229e0da56966",
-      "bytes": 146845
+      "sha256": "6ebacf13af910a8a9d5fe432d7e15d58305609ba264ad07e8433e7c7e4277f92",
+      "bytes": 198562
     },
     "-fixed-research": {
       "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/pressure-validation-fixed-research.pine",
-      "sha256": "0425a544735dcc3d5b9612a5c8a2ab9f466edc9b48d78bc06da7dc2ab0505853",
-      "bytes": 146841
+      "sha256": "61a77c7c1244117db8a9596eb3b9e091df0c1894a73354f1bcf4a03e4023d898",
+      "bytes": 198558
     },
     "-fixed-level1": {
       "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/pressure-validation-fixed-level1.pine",
-      "sha256": "d893a896fce23550577454247582105e6cae50c99b58b8eb1c852db5ff15b49c",
-      "bytes": 146845
+      "sha256": "11795a1280ce3a048166b7ea6488b159f88b4cc7810b0349ff8faff86442d063",
+      "bytes": 198562
     },
     "-fixed-pending16": {
       "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/pressure-validation-fixed-pending16.pine",
-      "sha256": "b882be625cd557a74cf67712e6910e28b5172f121c02fd5c9ff18765c2fe3df8",
-      "bytes": 146845
+      "sha256": "53fff2e1dd99ab8f898d966b103e56a0b0adc95f3ed91e043ed1d0d7e3b76195",
+      "bytes": 198562
+    },
+    "-fixed-signals-off": {
+      "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/pressure-validation-fixed-signals-off.pine",
+      "sha256": "8c9d5a65151e89378d0237108386db38ed7ff456a5569a1408964e32835392d9",
+      "bytes": 198563
+    },
+    "-fixed-signallimit2": {
+      "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/pressure-validation-fixed-signallimit2.pine",
+      "sha256": "aee1e6ec4bdc83333609cc94a997fd76cb3361e099a6b820a501b744ca51b135",
+      "bytes": 198560
+    },
+    "-fixed-macd100": {
+      "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/pressure-validation-fixed-macd100.pine",
+      "sha256": "009a4d3b62801fb977fc3d0fdd4be659617da22081e1ec9ef26888ee0b3ec7ba",
+      "bytes": 198523
     },
     "-deep": {
       "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/pressure-validation-deep.pine",
-      "sha256": "9b7f61aeb9b6e204922dbd7dab9d0bec1ad2ca868d7f21c4379d0b6daf662bdf",
-      "bytes": 146799
+      "sha256": "eac0ca8e5f213191f3ac1809215100f25d60935481b4fa1d4a04bcdf0674e164",
+      "bytes": 198518
     }
   },
   "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/pressure-validation.pine",
-  "sha256": "7a9bb79fe2bbf59054db57f09a186128b99b557fef921fe0c0afa66e529d23bd"
+  "sha256": "cae09dbeeb7d2c46696104d63e80c07230894b8a5845401ef65d56d57a283de0"
 }

@@ -77,17 +77,26 @@ test('反弹只有一段（还没回调）：不出门槛；低点是最后一�
   assert.equal(live.gate.l2.provisional, true);
 });
 
-test('默认 md 只出表与门槛，verbose 才有推算、§3.3 与 0.236', () => {
+test('默认 md 先出表与门槛，推算、§3.3 与 0.236 折叠在 <details>；verbose 直接展开', () => {
   const rc = build(BASE, BASE_FINE);
   const nr = { reboundConfirmation: rc, axis2Roles: [{ legCn: 'b 腿' }], higherDegree: { state: 'reached', invalid: false }, completedReading: { nextLegs: [] } };
   const md = E.renderReboundConfirmation(nr, 2);
-  assert.match(md, /### 止跌后反弹到哪算开始（低点 75736\.38/);
-  assert.match(md, /\| 78063\.3 \| 最后一小段下跌结束，小级别反弹开始 \| 已越过/);
-  assert.match(md, /\| 87395\.67 \| 整段回调结束（b 腿 走完） \| 未到/);
-  assert.match(md, /守住 \*\*79952\*\* 且冲破 \*\*81196\.01\*\* → 可能在走五浪，支持“已走完”/);
-  assert.match(md, /先跌破 79952 → 反弹更像三波，支持“横着走”/);
-  assert.doesNotMatch(md, /§3\.3|0\.236|浪③ 目标/);
+  const foldTag = '<details><summary>展开每条线与五浪门槛的来历</summary>';
+  const foldIdx = md.indexOf(foldTag);
+  assert.ok(foldIdx > 0, '默认 md 应折叠来历与推算');
+  const visible = md.slice(0, foldIdx);
+  const folded = md.slice(foldIdx);
+  assert.match(visible, /### 止跌后反弹到哪算开始（低点 75736\.38/);
+  assert.match(visible, /\| 78063\.3 \| 最后一小段下跌结束，小级别反弹开始 \| 已越过/);
+  assert.match(visible, /\| 87395\.67 \| 整段回调结束（b 腿 走完） \| 未到/);
+  assert.match(visible, /守住 \*\*79952\*\* 且冲破 \*\*81196\.01\*\* → 可能在走五浪，支持“已走完”/);
+  assert.match(visible, /先跌破 79952 → 反弹更像三波，支持“横着走”/);
+  assert.doesNotMatch(visible, /§3\.3|0\.236|浪③ 目标|见 `--verbose`/);
+  assert.match(folded, /80834\.38 = 75736\.38 \+ 5098/);
+  assert.match(folded, /0\.236 回撤位 78487\.97/);
+  assert.match(folded, /85411\.63 \/ 88785\.68/);
   const v = E.renderReboundConfirmation(nr, 2, { verbose: true });
+  assert.doesNotMatch(v, /<details>/);
   assert.match(v, /80834\.38 = 75736\.38 \+ 5098/);
   assert.match(v, /0\.236 回撤位 78487\.97/);
   assert.match(v, /锯齿形的 C 浪同样会越过 A 浪终点/);

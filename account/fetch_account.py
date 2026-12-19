@@ -17,15 +17,10 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
-import hmac
 import json
 import os
 import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -33,42 +28,34 @@ ACCOUNT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ACCOUNT_DIR.parent
 HISTORY_DIR = ACCOUNT_DIR / "history"
 
-LIVE = {"usdm": "https://fapi.binance.com", "coinm": "https://dapi.binance.com"}
-DEMO = {"usdm": "https://demo-fapi.binance.com", "coinm": "https://demo-dapi.binance.com"}
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from journal.binance_client import (  # noqa: E402
+    DEMO,
+    LIVE,
+    BinanceAPIError,
+    api_get as shared_api_get,
+    http_get_json as shared_http_get_json,
+    load_env,
+)
 
 
 # --------------------------------------------------------------------------- #
-# .env / HTTP
+# .env / HTTP（复用 journal.binance_client，错误仍转 SystemExit 以保持原行为）
 # --------------------------------------------------------------------------- #
-def load_env(path: Path) -> None:
-    if not path.exists():
-        return
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, _, v = line.partition("=")
-        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
-
-
 def http_get_json(url: str, headers: dict[str, str] | None = None):
-    req = urllib.request.Request(url, headers=headers or {})
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", "replace")
-        raise SystemExit(f"HTTP {exc.code} on {url.split('?')[0]}: {body}") from exc
+        return shared_http_get_json(url, headers=headers)
+    except BinanceAPIError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def api_get(base: str, path: str, params: dict | None, key: str, secret: str):
-    payload = {k: v for k, v in (params or {}).items() if v is not None}
-    payload["timestamp"] = int(time.time() * 1000)
-    payload["recvWindow"] = 60000
-    query = urllib.parse.urlencode(payload)
-    payload["signature"] = hmac.new(secret.encode(), query.encode(), hashlib.sha256).hexdigest()
-    return http_get_json(f"{base}{path}?{urllib.parse.urlencode(payload)}",
-                         {"X-MBX-APIKEY": key})
+    try:
+        return shared_api_get(base, path, params, key, secret)
+    except BinanceAPIError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def f(x, default=0.0) -> float:

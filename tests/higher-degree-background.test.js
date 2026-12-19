@@ -177,7 +177,12 @@ test('报告范围、轴①背景、不可用原因，已验证父级首位仍�
   assert.doesNotMatch(md, /大级别背景见轴①/);
   assert.match(md, /## 大级别背景（一句话）/);
   assert.match(md, /前面那段大上涨 50→220（[^）]+），途中没有像样的回调；这轮下跌 220→60 跌了 73%，已经超过前段内部任何回调——那段大上涨大概率已经走完/);
-  assert.doesNotMatch(md, /§3\.3|口径不一致/, '默认 md 的大级别背景不出术语');
+  const bgFoldIdx = md.indexOf('<details><summary>展开大级别推算过程');
+  assert.ok(bgFoldIdx > md.indexOf('## 大级别背景（一句话）'), '大级别推算过程应折叠在二级 <details> 内');
+  const bgVisible = md.slice(md.indexOf('## 大级别背景（一句话）'), bgFoldIdx);
+  const bgFolded = md.slice(bgFoldIdx);
+  assert.doesNotMatch(bgVisible, /§3\.3|口径不一致/, '默认 md 的大级别背景可见区不出术语');
+  assert.match(bgFolded, /口径不一致/, '大级别推算过程折叠区内应含详细结论');
   assert.match(E.renderMarkdownReport(meta, tree, null, { background, verbose: true }), /口径不一致/);
   const verified = { ...tree, primary: { ...tree.primary, score: { ...tree.primary.score, verificationStatus: 'verified' } } };
   const pd = E.deriveParentDegree(verified);
@@ -264,21 +269,31 @@ test('数浪范围的日期与报告元信息同一时区（UTC+8 / 交易所时
   assert.equal(E.scopeTime('2026-03-02T00:00:00.000Z', { timeframe: '1d', market: 'us' }, 'bar'), '2026-03-02');
 });
 
-test('默认 md：大级别背景只出一段大白话、不出顶层读法，JSON 不变；--verbose 恢复全文（日线同样适用）', () => {
+test('默认 md：大级别背景先出大白话，周/月线阶梯表与顶层读法收进二级折叠，JSON 不变；--verbose 直接展开（日线同样适用）', () => {
   const { meta, tree } = reportFixture();
   const background = calculate(fixture([10, 100, 20, 120, 25, 130, 40, 150, 50, 200]));
   const topLevel = E.buildTopLevelReadings(background, tree.primary);
   const bgBefore = JSON.stringify(background), tlBefore = JSON.stringify(topLevel);
   for (const timeframe of ['1h', '1d']) {
     const md = E.renderMarkdownReport({ ...meta, timeframe }, tree, null, { background, topLevel });
-    assert.match(md, /## 大级别背景（一句话）\n\n前面那段大/);
-    assert.match(md, /推算过程见 `--verbose`/);
-    for (const s of ['月线主要摆动', '| 级别 | 前段起点', '## 顶层读法', '，顶层：', '§3.3', '前段证据']) {
-      assert.ok(!md.includes(s), `${timeframe} 默认 md 不应含「${s}」`);
+    assert.doesNotMatch(md, /推算过程见 `--verbose`/, '不再保留见 --verbose 占位');
+    const foldStart = md.indexOf('<details><summary>展开大级别推算过程（周/月线阶梯表、顶层读法）</summary>');
+    assert.ok(foldStart > 0, `${timeframe} 默认 md 应含大级别推算过程折叠块`);
+    const visible = md.slice(0, foldStart);
+    const foldEnd = md.indexOf('</details>', foldStart);
+    const folded = md.slice(foldStart, foldEnd);
+    assert.match(visible, /## 大级别背景（一句话）\n\n前面那段大/);
+    for (const s of ['月线主要摆动', '| 级别 | 前段起点', '## 顶层读法', '§3.3', '前段证据']) {
+      assert.ok(!visible.includes(s), `${timeframe} 默认 md 折叠前可见区不应含「${s}」`);
     }
+    assert.ok(!md.includes('，顶层：'), `${timeframe} 默认 md 不含 renderParentRole 逐条顶层佐证`);
+    assert.match(folded, /月线主要摆动/);
+    assert.match(folded, /\| 级别 \| 前段起点/);
+    assert.match(folded, /## 顶层读法（自价格 0，周线）/);
     assert.match(md, /数浪范围：/, '数浪范围声明保留');
   }
   const verbose = E.renderMarkdownReport({ ...meta, timeframe: '1h' }, tree, null, { background, topLevel, verbose: true });
+  assert.ok(!verbose.includes('展开大级别推算过程'), 'verbose 模式直接展开，不套二级折叠');
   assert.match(verbose, /月线主要摆动/);
   assert.match(verbose, /\| 级别 \| 前段起点/);
   assert.match(verbose, /## 顶层读法（自价格 0，周线）/);
@@ -301,4 +316,17 @@ test('大级别背景大白话：前段已走完 / 未走完两种措辞', () =>
   assert.match(done, /要么只是大调整中途的反弹（之后还会再跌），要么是新一轮上涨的开始/);
   const notDone = E.renderHigherDegreePlain(mk(false), 2);
   assert.match(notDone, /没超过那次回调——那段上涨可能还没走完/);
+
+  // 大幅度前段牛市（15476 -> 126199.63，窗口跌至 40832.87）：补充线性/对数已回撤与下方未触及回撤刻度，且不出术语
+  const btcBg = { available: true, ladder: [{
+    start: { price: 15476, timestamp: Date.parse('2022-11-21T00:00:00Z') / 1000 },
+    end: { price: 126199.63, timestamp: Date.parse('2025-10-06T00:00:00Z') / 1000 },
+    windowMove: { absolute: 126199.63 - 40832.87, percentage: (126199.63 - 40832.87) / 126199.63 },
+    maxInternalRetrace: { percentage: { ratio: 0.3358 } },
+    section33: { consistent: true, absoluteExceeds: true, percentageExceeds: true },
+  }] };
+  const btcPlain = E.renderHigherDegreePlain(btcBg, 2);
+  assert.match(btcPlain, /按前段大上涨 15476→126199\.63 衡量，40832\.87 已回撤 77%（线性）\/ 54%（对数）/);
+  assert.match(btcPlain, /若继续深调，下方参考回撤位在 39170\.86（线性 78\.6%）、34499\.54（对数 61\.8%）、24249\.24（对数 78\.6%）（仅比例参考，非必到）。/);
+  assert.doesNotMatch(btcPlain, /§3\.3|口径不一致|前段证据|月线主要摆动|顶层读法/);
 });

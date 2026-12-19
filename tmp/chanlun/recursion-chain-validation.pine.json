@@ -1,0 +1,12 @@
+{
+  "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/recursion-chain-validation.pine",
+  "productionSha256": "2f7c2e8dafb895a3b9fe60c67562c6ad508dac0d86144cc189782f6366907148",
+  "fixture": "tests/fixtures/chanlun/recursion/level-chain.json",
+  "coreHash": "7bea4f3a789c862e6beaa3ea2f21e60843f21b52c13cc4e7f9a7db61ba5479d0",
+  "sha256": "b96032474704b8477e06679ba6d4845f4d7bf6d0ff2d87c366b69d82e0298d8b",
+  "bytes": 150070,
+  "cases": 3,
+  "prefixes": 84,
+  "fixtureHash": "df7dbd1424fd519ee1e3782809855f645cd5c3f23dc5050cdb2197df18024544",
+  "execution": "not run in Pine"
+}

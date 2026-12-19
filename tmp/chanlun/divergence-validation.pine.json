@@ -1,8 +1,8 @@
 {
   "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/divergence-validation.pine",
-  "productionSha256": "fb8deee72ffc8302bedf07ce562690008d26a6829f0a48e6060a6acdc8a8f963",
-  "sha256": "0b2f01f584c24b4addc0cdf503e648f05f5f36e92c3a140e8139db49d3e6e048",
-  "leanSha256": "bd68435a48a35dd60d9693bd79b084944a8818821b559c212c050aec51bd1c9c",
+  "productionSha256": "3f2bd7e1d33a36ab23f5589b545c79dbaa542e169eb311506e418e73c5a862df",
+  "sha256": "1ae8b99b6a8ab8aac04b358876d2f64b23323f061fb71451779eb466bf59c403",
+  "leanSha256": "fe1d7cd608648d95654a4b1df9691ecc66ed58b4ab0caaf2f7363c2e32120a6e",
   "coreHash": "7bea4f3a789c862e6beaa3ea2f21e60843f21b52c13cc4e7f9a7db61ba5479d0",
   "coreSubsetHash": "7034772ef7787c19cda20f625b324acf46f2d91731970ac2547505694c9d13d5",
   "coreUnits": [
@@ -44,7 +44,7 @@
     "chan_stack_step"
   ],
   "sectionHash": "f5869e11d7ccf2784cf9c66019167facfe4bf15c261020f22db3a422a8f0b178",
-  "divergenceHash": "89ebf4da55d2375b03948f98cb8691a1c6c0d27a5f3f477bfc4f31ea5f903d04",
+  "divergenceHash": "3c83d1362480e24f796c2144eb5644bf3f6d944fbc692ad8be5fe49413e65446",
   "fixtures": 19,
   "prefixes": 154,
   "events": 25,
@@ -58,7 +58,7 @@
     "not-new-extreme",
     "touch-edge"
   ],
-  "bytes": 80523,
-  "leanBytes": 72527,
+  "bytes": 80840,
+  "leanBytes": 72696,
   "execution": "not run in Pine"
 }

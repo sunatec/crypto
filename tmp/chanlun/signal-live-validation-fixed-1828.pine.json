@@ -1,0 +1,10 @@
+{
+  "output": "/Users/mac/Fan/Dev/crypto/tmp/chanlun/signal-live-validation-fixed-1828.pine",
+  "sha256": "4cac9300a4f5f82916a1fc98a199f058afe10b925cfd598f60a55e479f3c1a5f",
+  "bytes": 195986,
+  "baseSha256": "15166711b6badaebeec179253956407b3ebe574f7dcc7a8dbb2804a31537fd30",
+  "requestedStart": 1797272880000,
+  "requestedStartUtc": "2026-12-14T18:28:00.000Z",
+  "scope": "fixed-start reload snapshot for injection run at live window start 12-14 18:28",
+  "execution": "awaiting live TradingView run"
+}

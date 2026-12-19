@@ -796,6 +796,7 @@ type ChanSignalLayer
     int count = 0
     int dropped = 0
     int signalLimit = 128
+    bool blocked = false
     array<ChanComponent> recent
     array<ChanSignalMemo> memos
     array<ChanSignalWait> waits
@@ -871,13 +872,16 @@ chan_signal_wset(ChanCenterState centers, ChanMovementState movements) =>
             result.push(live)
     result
 chan_signal_emit(ChanSignalLayer state, ChanSignal signal) =>
-    state.signals.push(signal)
-    if state.signals.size() > state.signalLimit
-        state.signals.shift()
+    bool accepted = false
+    if not state.blocked and state.signals.size() < state.signalLimit
+        state.signals.push(signal)
+        state.events.push(signal)
+        state.count += 1
+        accepted := true
+    else
+        state.blocked := true
         state.dropped += 1
-    state.events.push(signal)
-    state.count += 1
-    true
+    accepted
 chan_signal_decide(ChanSignalLayer state, ChanSignalMemo memo, string type, string ruleId, ChanComparison comparison, array<string> dependencies, ChanComponent c, int d) =>
     string reason = ""
     if d * (comparison.c.extremeTicks - comparison.a.extremeTicks) <= 0
@@ -888,12 +892,12 @@ chan_signal_decide(ChanSignalLayer state, ChanSignalMemo memo, string type, stri
         reason := "area-not-smaller"
     if reason == ""
         ChanSignal signal = ChanSignal.new(state.contextId + "/L" + str.tostring(state.layer) + "/" + type + "/" + c.id, type, state.layer, d == 1 ? -1 : 1, c.realEndTicks, c.realEndTime, c.confirmedAt, dependencies, comparison, ruleId)
-        chan_signal_emit(state, signal)
-        if type == "first"
-            memo.firstDone := true
-            state.waits.push(ChanSignalWait.new(signal.id, c.id, d, c.realEndTicks))
-        else
-            memo.consolidationDone := true
+        if chan_signal_emit(state, signal)
+            if type == "first"
+                memo.firstDone := true
+                state.waits.push(ChanSignalWait.new(signal.id, c.id, d, c.realEndTicks))
+            else
+                memo.consolidationDone := true
     else
         state.notes.push(ChanSignalNote.new(type, reason, comparison, dependencies))
     true
@@ -951,7 +955,7 @@ chan_signal_third(ChanSignalLayer state, ChanCenter closed, ChanComponent ret) =
     true
 chan_signal_layer_step(ChanSignalLayer source, ChanCenterState centers, ChanMovementState movements, ChanComponent component, ChanMacd macd) =>
     ChanSignalLayer state = chan_signal_layer_clone(source)
-    if component.ordinal > source.lastOrdinal
+    if component.ordinal > source.lastOrdinal and not source.blocked
         state.lastOrdinal := component.ordinal
         state.recent.push(component)
         if state.recent.size() > 6

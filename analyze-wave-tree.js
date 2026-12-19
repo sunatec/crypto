@@ -36,6 +36,7 @@ const marketData = require('./market-data.js');
 const { getCandles } = require('./candle-cache.js');
 const { fetchBinancePage, fetchBinanceTickSize, binanceSymbol, BINANCE_GRANULARITIES } = require('./binance-candle-transport.js');
 const spikeDetection = require('./spike-detection.js');
+const recentAnalysis = require('./recent-subdegree-analysis.js');
 
 const SOURCE_LABELS = {
   coinbase: 'Coinbase Exchange candles API',
@@ -46,11 +47,72 @@ const SOURCE_LABELS = {
 
 // Binance 现货原生支持全部所需周期，日内/日线直接原生取（不合成）；周/月/年从日线无损派生，
 // 避开变长月份与周起始日在固定秒网格缓存里的对齐问题（与大级别背景「清洗后日线→聚合」同源）。
-const BINANCE_NATIVE_GRANULARITY = { '5m': 300, '1h': 3600, '4h': 14400, '1d': 86400 };
+const BINANCE_NATIVE_GRANULARITY = { '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 };
 function binanceFetchPlan(tfKey, tf) {
   const native = BINANCE_NATIVE_GRANULARITY[tfKey];
   if (native) return { gran: native, aggTf: { fetchGranularity: native, aggregate: 'none' } };
   return { gran: 86400, aggTf: tf }; // 1w/1m/1y：取日线再按既有聚合派生
+}
+
+/**
+ * 截断落在 endTs 处的未走完尾柱：仅用严格收盘于 endTs 之前的子柱重算 OHLCV，绝不泄漏未来极值。
+ */
+function clipPartialTailCandle(candles, { barSec, endTs, finerCandles = [], finerBarSec = 0 } = {}) {
+  const list = Array.isArray(candles)
+    ? candles.filter((c) => c && Number.isFinite(c.timestamp) && (!Number.isFinite(endTs) || c.timestamp <= endTs))
+    : [];
+  if (!list.length || !Number.isFinite(barSec) || !Number.isFinite(endTs) || barSec <= 0) return list;
+  const last = list[list.length - 1];
+  if (endTs >= last.timestamp + barSec) return list;
+  if (endTs <= last.timestamp) return list.slice(0, -1);
+
+  const step = Number.isFinite(finerBarSec) && finerBarSec > 0 ? finerBarSec : 0;
+  const sub = step > 0 && Array.isArray(finerCandles)
+    ? finerCandles
+        .filter((c) => c && Number.isFinite(c.timestamp) && c.timestamp >= last.timestamp && c.timestamp + step <= endTs)
+        .sort((a, b) => a.timestamp - b.timestamp)
+    : [];
+  if (sub.length > 0) {
+    const built = {
+      ...last,
+      timestamp: last.timestamp,
+      open: sub[0].open,
+      high: Math.max(...sub.map((c) => c.high)),
+      low: Math.min(...sub.map((c) => c.low)),
+      close: sub[sub.length - 1].close,
+      volume: sub.reduce((s, c) => s + (Number.isFinite(c.volume) ? c.volume : 0), 0),
+    };
+    return [...list.slice(0, -1), built];
+  }
+  return list.length > 1 ? list.slice(0, -1) : list;
+}
+
+/**
+ * 历史盘中回测（--end 早于当前）时，若尾柱尚未完整收盘，拉取细周期并截断重算尾柱；实时 --end now 不触发。
+ */
+async function clipHistoricalTailIfNeeded(candles, { barSec, endTs, nowSec = Math.floor(Date.now() / 1000), fetchFinerFn } = {}) {
+  const list = Array.isArray(candles)
+    ? candles.filter((c) => c && Number.isFinite(c.timestamp) && (!Number.isFinite(endTs) || c.timestamp <= endTs))
+    : [];
+  if (!Number.isFinite(endTs) || endTs >= nowSec - 60 || !Number.isFinite(barSec) || barSec <= 300) {
+    return list;
+  }
+  if (!list.length) return list;
+  const last = list[list.length - 1];
+  if (endTs >= last.timestamp + barSec) return list;
+  if (endTs <= last.timestamp) return list.slice(0, -1);
+
+  const finerBarSec = (barSec >= 14400 && (endTs - last.timestamp) >= 900) ? 900 : 300;
+  let finerCandles = [];
+  if (typeof fetchFinerFn === 'function') {
+    try {
+      const res = await fetchFinerFn(finerBarSec, new Date(last.timestamp * 1000), new Date(endTs * 1000));
+      if (Array.isArray(res)) finerCandles = res;
+    } catch (_) {
+      finerCandles = [];
+    }
+  }
+  return clipPartialTailCandle(list, { barSec, endTs, finerCandles, finerBarSec });
 }
 const {
   fetchCandles,
@@ -203,6 +265,10 @@ function makeJudge(id, layer, desc, test, options = {}) {
     desc,
     test,
     kind: options.kind || 'rule', // 'rule' | 'guideline'
+    // 书§3.6：只有各浪型「验证手册」（§4.1/§5.1/§6.2/§7.1）里的规则是硬规则；手册外的正文条款与
+    // 引擎自加闸门为 'auxiliary'——不计违规、不判无效，排序排在指引之后（demote-non-manual-rules）。
+    source: options.source || 'manual', // 'manual' | 'auxiliary'
+    ...(options.basisRef ? { basisRef: options.basisRef } : {}),
   };
 }
 
@@ -232,11 +298,15 @@ function safeTest(judge, ctx) {
 function scoreCandidate(ctx, m) {
   const rules = m.rules.slice().sort((a, b) => LAYER_ORDER[a.layer] - LAYER_ORDER[b.layer]);
 
-  const failed = [], pendingRules=[];
+  const failed = [], pendingRules=[], auxFailed=[];
   let overshootSum = 0;
   for (const r of rules) {
     const res = safeTest(r, ctx);
     if(res.undetermined) { pendingRules.push({id:r.id,desc:r.desc,layer:r.layer,reason:res.reason});continue; }
+    if (!res.pass && r.source === 'auxiliary') {
+      auxFailed.push({ id: r.id, layer: r.layer, desc: r.desc, overshoot: res.overshoot, source: 'auxiliary', basisRef: r.basisRef || null });
+      continue;
+    }
     if (!res.pass) {
       failed.push({ id: r.id, layer: r.layer, desc: r.desc, overshoot: res.overshoot });
       overshootSum += res.overshoot;
@@ -267,6 +337,8 @@ function scoreCandidate(ctx, m) {
     guideHits, // 书§3.6：浪型指引 > 比率指引 > 时间指引，排名按层比较（compareCandidates）
     tier4: 0, // 跨级别指引，M3 接入
     failed,
+    auxFailed, // 辅助条款不符（不计 tier1/tier2/severe）
+    auxiliary: auxFailed.length,
     hits,
     guidelineTotal: total,
     penalized: failed.length > 0, // Q3=b：带违规即被降级标记
@@ -293,11 +365,17 @@ function compareCandidates(a, b) {
   const ia = a.incompleteness || 0;
   const ib = b.incompleteness || 0;
   if (ia !== ib) return ia - ib;
+  const ta = (a.nonExtremeEnd || a.truncated) ? 1 : 0;
+  const tb = (b.nonExtremeEnd || b.truncated) ? 1 : 0;
+  if (ta !== tb) return ta - tb;
   const ca = a.complexity || 0;
   const cb = b.complexity || 0;
   if (ca !== cb) return ca - cb;
   const g = compareGuideHits(a, b);
   if (g !== 0) return g;
+  // 辅助条款（验证手册之外的正文条款/引擎闸门）排在指引之后：不符越少越优（demote-non-manual-rules）
+  const xa = a.auxiliary || 0, xb = b.auxiliary || 0;
+  if (xa !== xb) return xa - xb;
   if (a.tier4 !== b.tier4) return b.tier4 - a.tier4;
   return 0;
 }
@@ -496,7 +574,7 @@ function buildDiagonalManual(direction, position) {
     }),
     makeJudge('diagonal.pattern.wave4-not-retrace-100-of-3', 'pattern', '4浪不能折返3浪的100%', (ctx) => {
       const [, , p2, p3, p4] = ctx.points;
-      return normGate(isUp ? p4.price > p2.price : p4.price < p2.price, absLen(p2, p4), absLen(p2, p3));
+      return book.pathGate(ctx, p3, p4, p2.price, isUp, absLen(p2, p3));
     }),
     makeJudge('diagonal.pattern.wave3-not-shortest', 'pattern', '3浪一定不是最短的', (ctx) => {
       const [p0, p1, p2, p3, p4, p5] = ctx.points;
@@ -549,6 +627,11 @@ function buildExpandingEndingManual(direction) {
   const base=buildDiagonalManual(direction,'ending');
   const rules=base.rules.filter(r=>r.id!=='diagonal.pattern.boundaries-converge');
   const guidelines=base.guidelines.filter(g=>g.id!=='diagonal.ratio.converging');
+  guidelines.push(makeJudge('diagonal-expanding.guide.expanding-lengths', 'ratio', '扩散楔形通常呈扩张趋势（3浪>1浪且5浪>3浪，指引）', (ctx) => {
+    const [p0, p1, p2, p3, p4, p5] = ctx.points;
+    const w1 = absLen(p0, p1); const w3 = absLen(p2, p3); const w5 = absLen(p4, p5);
+    return { pass: w3 > w1 && w5 > w3, overshoot: 0 };
+  }, { kind: 'guideline', basis: 'price' }));
   rules.push(makeJudge('diagonal-expanding.pattern.boundaries-diverge','pattern','扩散终结：1-3与2-4边界向未来张开（书§4.6；详细专章未提供）',ctx=>{
     const [,a,b,c,d]=ctx.points,l=book.line(a,c),r=book.line(b,d);
     if(!l||!r) return {pass:false,overshoot:1};
@@ -719,13 +802,32 @@ function buildExpandedFlatManual(direction) {
       const { aM, bM } = flatMeasures(ctx, direction);
       return normRange(safeRatio(bM.gross, aM.gross), 1.0, Infinity, { inclusiveMin: false });
     }, { basis: 'gross' }),
+    makeJudge('flat-expanded.pattern.b-exceeds-a-start', 'pattern', '扩散平台形：b浪终点须超过a浪起点', (ctx) => {
+      const { p0, p2, aPrice } = flatMeasures(ctx, direction);
+      const pass = isUp ? p2.price < p0.price : p2.price > p0.price;
+      return normGate(pass, absLen(p0, p2), aPrice);
+    }),
     makeJudge('flat-expanded.pattern.c-exceeds-a-end', 'pattern', '扩散平台形：c浪须超过a浪终点', (ctx) => {
       const { p1, p3, aPrice } = flatMeasures(ctx, direction);
       const pass = isUp ? p3.price > p1.price : p3.price < p1.price;
       return normGate(pass, absLen(p1, p3), aPrice);
     }),
   ];
-  return { patternType: 'flat', direction, mode: 'expanded', label: '扩散平台形（Expanded Flat）', rules, guidelines: [] };
+  const guidelines = [
+    makeJudge('flat-expanded.guide.b-near-1.236a', 'ratio', '扩散平台形：b浪运行总量通常接近a浪的1.236倍（书§5.4.2）', (ctx) => {
+      const { aM, bM } = flatMeasures(ctx, direction);
+      const r = safeRatio(bM.gross, aM.gross);
+      return { pass: r !== null && Math.abs(r - 1.236) <= 0.15, overshoot: 0 };
+    }, { kind: 'guideline', basis: 'gross' }),
+    makeJudge('flat-expanded.guide.c-1.236-1.618', 'ratio', '扩散平台形：c浪运行总量通常为a/b浪的1.236~1.618倍（书§5.4.2）', (ctx) => {
+      const { aM, bM, cM } = flatMeasures(ctx, direction);
+      const ra = safeRatio(cM.gross, aM.gross);
+      const rb = safeRatio(cM.gross, bM.gross);
+      const ok = (r) => r !== null && r >= 1.1 && r <= 1.78;
+      return { pass: ok(ra) || ok(rb), overshoot: 0 };
+    }, { kind: 'guideline', basis: 'gross' }),
+  ];
+  return { patternType: 'flat', direction, mode: 'expanded', label: '扩散平台形（Expanded Flat）', rules, guidelines };
 }
 
 // 书 §5.4.3 顺势平台形：b运行总量>a，c不超过a终点但与a重叠（外观像菱形）
@@ -736,13 +838,32 @@ function buildRunningFlatManual(direction) {
       const { aM, bM } = flatMeasures(ctx, direction);
       return normRange(safeRatio(bM.gross, aM.gross), 1.0, Infinity, { inclusiveMin: false });
     }, { basis: 'gross' }),
+    makeJudge('flat-running.pattern.b-exceeds-a-start', 'pattern', '顺势平台形：b浪终点须超过a浪起点', (ctx) => {
+      const { p0, p2, aPrice } = flatMeasures(ctx, direction);
+      const pass = isUp ? p2.price < p0.price : p2.price > p0.price;
+      return normGate(pass, absLen(p0, p2), aPrice);
+    }),
     makeJudge('flat-running.pattern.c-not-exceed-a-end', 'pattern', '顺势平台形：c浪不超过a浪终点', (ctx) => {
       const { p1, p3, aPrice } = flatMeasures(ctx, direction);
       const pass = isUp ? p3.price <= p1.price : p3.price >= p1.price;
       return normGate(pass, absLen(p1, p3), aPrice);
     }),
   ];
-  return { patternType: 'flat', direction, mode: 'running', label: '顺势平台形（Running Flat）', rules, guidelines: [] };
+  const guidelines = [
+    makeJudge('flat-running.guide.b-near-1.236a', 'ratio', '顺势平台形：b浪运行总量通常接近a浪的1.236倍（书§5.4.3）', (ctx) => {
+      const { aM, bM } = flatMeasures(ctx, direction);
+      const r = safeRatio(bM.gross, aM.gross);
+      return { pass: r !== null && Math.abs(r - 1.236) <= 0.15, overshoot: 0 };
+    }, { kind: 'guideline', basis: 'gross' }),
+    makeJudge('flat-running.guide.c-0.618-1.0', 'ratio', '顺势平台形：c浪运行总量通常为a/b浪的0.618~1倍（书§5.4.3）', (ctx) => {
+      const { aM, bM, cM } = flatMeasures(ctx, direction);
+      const ra = safeRatio(cM.gross, aM.gross);
+      const rb = safeRatio(cM.gross, bM.gross);
+      const ok = (r) => r !== null && r >= 0.55 && r <= 1.1;
+      return { pass: ok(ra) || ok(rb), overshoot: 0 };
+    }, { kind: 'guideline', basis: 'gross' }),
+  ];
+  return { patternType: 'flat', direction, mode: 'running', label: '顺势平台形（Running Flat）', rules, guidelines };
 }
 
 // ---- 联合形：双重 / 三重横向整理（书 1.7；调整类）----
@@ -790,6 +911,14 @@ function buildTripleSidewaysManual(direction) {
     makeJudge('sideways-triple.time.y-le-5w','time','y时间≤w时间5倍（书§6.11）',ctx=>{
       const p=ctx.points;return normRange(legIndexTime(p[2],p[3])/legIndexTime(p[0],p[1]),0,5);
     }),
+    // 第8章缺失：对称于 §6.11（x≤1.5w、y≤5w）的 xx/z 上限记为手册外辅助条款，不计硬违规。
+    makeJudge('sideways-triple.ratio.xx-le-1.5y-gross','ratio','xx运行总量≤y的1.5倍（对照书§6.11，手册外辅助条款）',ctx=>{
+      const p=ctx.points,y=book.extrema(ctx,p[2],p[3]),xx=book.extrema(ctx,p[3],p[4]);
+      return normRange(safeRatio(xx.hi-xx.lo,y.hi-y.lo),0,1.5);
+    },{basis:'gross',source:'auxiliary',basisRef:'§6.11'}),
+    makeJudge('sideways-triple.time.z-le-5y','time','z时间≤y时间5倍（对照书§6.11，手册外辅助条款）',ctx=>{
+      const p=ctx.points;return normRange(legIndexTime(p[4],p[5])/legIndexTime(p[2],p[3]),0,5);
+    },{source:'auxiliary',basisRef:'§6.11'}),
   ];
   return { patternType: 'sideways', direction, mode: 'triple', label: '三重横向整理（联合形 w-x-y-xx-z）', rules, guidelines: [] };
 }
@@ -802,15 +931,21 @@ function buildContractingTriangleManual(direction) {
   const legs = (pts) => [absLen(pts[0], pts[1]), absLen(pts[1], pts[2]), absLen(pts[2], pts[3]), absLen(pts[3], pts[4]), absLen(pts[4], pts[5])];
 
   const rules = [
-    makeJudge('triangle.pattern.ac-bd-converge', 'pattern', 'a-c/b-d须收缩，交点在e右且在a/b最长浪价格区间；只有b-d可水平（书§6.6）', ctx => {
-      return normGate(book.triangleGeometry(ctx.points).pass,1,1);
+    // 手册§6.2：两线向右收缩、不平行、交点在 e 终点之外（只能一条水平由「不平行」蕴含）。
+    makeJudge('triangle.pattern.ac-bd-converge', 'pattern', 'a-c/b-d须向右收缩、不平行，交点在e终点之外（书§6.2）', ctx => {
+      return normGate(book.triangleGeometry(ctx.points).manualPass,1,1);
     }),
-    ...[1,2,3,4].map(i=>makeJudge('triangle.pattern.path-'+['a','b','c','d','e'][i], 'pattern', '三角形'+['a','b','c','d','e'][i]+'完整路径越线限幅（书§6.14）',ctx=>{
+    // §6.6 外观（手册外）：交点在 a/b 最长浪价格区间内、只有 b-d 可水平。
+    makeJudge('triangle.pattern.apex-in-longest-range', 'pattern', '通道交点落在a/b最长浪价格区间内、a-c线不水平（书§6.6，手册外辅助条款）', ctx => {
+      return normGate(book.triangleGeometry(ctx.points).auxPass,1,1);
+    }, { source: 'auxiliary', basisRef: '§6.6' }),
+    // 手册§6.2 只限 c/d/e 越线 ≤10%；b 浪「须在通道内」出自 §6.14 正文，为辅助条款。
+    ...[1,2,3,4].map(i=>makeJudge('triangle.pattern.path-'+['a','b','c','d','e'][i], 'pattern', '三角形'+['a','b','c','d','e'][i]+'完整路径越线限幅'+(i===1?'（书§6.14，手册外辅助条款）':'（书§6.2）'),ctx=>{
       const p=ctx.points, r=book.extrema(ctx,p[i===4?3:2],p[i===4?4:3]);
       const allowance=i===1?0:0.1*(r.hi-r.lo);
       const excursion=book.triangleExcursion(ctx,i);
       return normGate(excursion<=allowance+1e-9,excursion-allowance,r.hi-r.lo);
-    },{basis:'gross'})),
+    },i===1?{basis:'gross',source:'auxiliary',basisRef:'§6.14'}:{basis:'gross'})),
     makeJudge('triangle.pattern.longest-is-a-or-b', 'pattern', '最长子浪只能是a或b（c/d/e 不能最长）', (ctx) => {
       const [w1, w2, w3, w4, w5] = legs(ctx.points);
       const cap = Math.max(w1, w2);
@@ -913,14 +1048,14 @@ function buildDoubleZigzagManual(direction) {
       const rt = legIndexTime(p2, p3) / legIndexTime(p1, p2);
       return notBothBeyond(rp, rt, 5);
     }),
-    makeJudge('zigzag-double.pattern.y-inside-0x','pattern','y任意子浪不得越过0-x连线（书§7.4）',ctx=>{
+    makeJudge('zigzag-double.pattern.y-inside-0x','pattern','y任意子浪不得越过0-x连线（书§7.4 艾略特通道，手册外辅助条款）',ctx=>{
       const p=ctx.points,rail=book.line(p[0],p[2]);
       if(!rail) return {pass:false,overshoot:1};
       const bars=(ctx.candles||[]).slice(p[2].index,p[3].index+1);
       const values=bars.length?bars.map(c=>({timestamp:c.timestamp,high:c.high,low:c.low})):p.slice(2,4).map(q=>({timestamp:book.time(q),high:q.price,low:q.price}));
       const over=Math.max(0,...values.map(c=>direction==='down'?c.high-rail.at(c.timestamp):rail.at(c.timestamp)-c.low));
       return normGate(over<=1e-9,over,absLen(p[0],p[1]));
-    },{basis:'gross'}),
+    },{basis:'gross',source:'auxiliary',basisRef:'§7.4'}),
   ];
   const guidelines = [
     makeJudge('zigzag-double.guide.x-retrace-30-70', 'ratio', 'x浪通常回撤w浪的30%~70%', (ctx) => {
@@ -1003,22 +1138,22 @@ function buildTripleZigzagManual(direction) {
       const [, , , p3, p4, p5] = ctx.points;
       return notBothBeyond(safeRatio(absLen(p4, p5), absLen(p3, p4)) || 0, legIndexTime(p4, p5) / legIndexTime(p3, p4), 5);
     }),
-    makeJudge('zigzag-triple.pattern.y-inside-0x','pattern','y任意子浪不得越过0-x连线（书§7.4）',ctx=>{
+    makeJudge('zigzag-triple.pattern.y-inside-0x','pattern','y任意子浪不得越过0-x连线（书§7.4 艾略特通道，手册外辅助条款）',ctx=>{
       const p=ctx.points,rail=book.line(p[0],p[2]);
       if(!rail) return {pass:false,overshoot:1};
       const bars=(ctx.candles||[]).slice(p[2].index,p[3].index+1);
       const values=bars.length?bars.map(c=>({timestamp:c.timestamp,high:c.high,low:c.low})):p.slice(2,4).map(q=>({timestamp:book.time(q),high:q.price,low:q.price}));
       const over=Math.max(0,...values.map(c=>direction==='down'?c.high-rail.at(c.timestamp):rail.at(c.timestamp)-c.low));
       return normGate(over<=1e-9,over,absLen(p[0],p[1]));
-    },{basis:'gross'}),
-    makeJudge('zigzag-triple.pattern.z-inside-0x','pattern','z任意子浪不得越过0-x连线（书§7.4）',ctx=>{
+    },{basis:'gross',source:'auxiliary',basisRef:'§7.4'}),
+    makeJudge('zigzag-triple.pattern.z-inside-0x','pattern','z任意子浪不得越过0-x连线（书§7.4 艾略特通道，手册外辅助条款）',ctx=>{
       const p=ctx.points,rail=book.line(p[0],p[2]);
       if(!rail) return {pass:false,overshoot:1};
       const bars=(ctx.candles||[]).slice(p[4].index,p[5].index+1);
       const values=bars.length?bars.map(c=>({timestamp:c.timestamp,high:c.high,low:c.low})):p.slice(4,6).map(q=>({timestamp:book.time(q),high:q.price,low:q.price}));
       const over=Math.max(0,...values.map(c=>direction==='down'?c.high-rail.at(c.timestamp):rail.at(c.timestamp)-c.low));
       return normGate(over<=1e-9,over,absLen(p[0],p[1]));
-    },{basis:'gross'}),
+    },{basis:'gross',source:'auxiliary',basisRef:'§7.4'}),
   ];
   const guidelines = [
     makeJudge('zigzag-triple.guide.x-retrace-30-70', 'ratio', 'x浪通常回撤w浪的30%~70%', (ctx) => {
@@ -1804,7 +1939,7 @@ function legCleanAs(childFine, patternId, candles, depth, opts) {
 function childPairScore(a,c) {
   const sa=a.score,sc=c.score;
   return {severe:(sa.severe||0)+(sc.severe||0),tier1:sa.tier1+sc.tier1,tier2:sa.tier2+sc.tier2,tier3:sa.tier3+sc.tier3,guideHits:sumGuideHits(sa.guideHits,sc.guideHits),tier4:sa.tier4+sc.tier4,
-    evidenceMode:sa.evidenceMode||sc.evidenceMode,pendingRatio:((sa.pendingRatio||0)+(sc.pendingRatio||0))/2,
+    auxiliary:(sa.auxiliary||0)+(sc.auxiliary||0),evidenceMode:sa.evidenceMode||sc.evidenceMode,pendingRatio:((sa.pendingRatio||0)+(sc.pendingRatio||0))/2,
     incompleteness:(sa.incompleteness||0)+(sc.incompleteness||0),complexity:(sa.complexity||0)+(sc.complexity||0)};
 }
 function selectedChildEvidence(previous,node) {
@@ -1814,6 +1949,9 @@ function selectedChildEvidence(previous,node) {
     selection:{reason:'采用满足父子约束的实际候选',points:c.points.map(p=>({price:p.price,index:p.index,timestamp:p.timestamp})),verificationStatus:c.score.verificationStatus || 'pending'}};
 }
 
+// 文法问题按来源分档：手册条款计违规；辅助条款（手册外正文）只计辅助数。排序键 = 硬×1000 + 辅助。
+const isAuxIssue = (x) => x && x.source === 'auxiliary';
+const issueRank = (issues) => issues.filter((x) => !isAuxIssue(x)).length * 1000 + issues.filter(isAuxIssue).length;
 function evaluateChildRoles(pat, legFines, candles, depth, opts) {
   const legLabels = waveLabelsFor(pat.id);
   const ewpLegs = pat.ewpLegs || [];
@@ -1829,7 +1967,7 @@ function evaluateChildRoles(pat, legFines, candles, depth, opts) {
       const r = evaluateLegRole(legFines[i], effectiveRole, candles, depth, childOpts, legLabels[i] || `第${i + 1}腿`, ewpLegs.includes(i));
       children.push(r.node);
       evidence.push({...r.evidence,legLabel:legLabels[i] || String(i+1)});
-      if (r.violates) { violations += 1; notes.push({ kind: 'grammar', desc: r.note, overshoot: 0 }); }
+      if (r.violates) { violations += 1; notes.push({ kind: 'grammar', desc: r.note, overshoot: 0, legIndex: i }); }
     });
     // Parent constraints use adopted structures even when finer descendants remain pending.
     // Try compatible A/C alternatives before rejecting their greedy pair.
@@ -1838,7 +1976,7 @@ function evaluateChildRoles(pat, legFines, candles, depth, opts) {
       let compatible=null;
       for(const a of choices(0)) for(const c of choices(2)) {
         const trial=[{...children[0],primary:a},children[1],{...children[2],primary:c}];
-        if(!book.parentChildIssues(pat.id,trial).length && (!compatible || compareCandidates(childPairScore(a,c),childPairScore(compatible[0].primary,compatible[2].primary))<0)) compatible=trial;
+        if(!book.parentChildIssues(pat.id,trial).some(x=>!isAuxIssue(x)) && (!compatible || compareCandidates(childPairScore(a,c),childPairScore(compatible[0].primary,compatible[2].primary))<0)) compatible=trial;
       }
       if(compatible) { children[0]=compatible[0];children[2]=compatible[2];
         for(const i of [0,2]) evidence[i]=selectedChildEvidence(evidence[i],children[i]); }
@@ -1846,28 +1984,35 @@ function evaluateChildRoles(pat, legFines, candles, depth, opts) {
     // Flat C, multi-zigzag W/Y and triangle 105% constraints can require a non-greedy child.
     for(let i=0;i<children.length;i++) {
       const n=children[i];if(!n || n.isLeaf) continue;
-      let issueCount=book.parentChildIssues(pat.id,children,(k,c)=>roleAllows(roles[k],c.patternId)).length;
+      let issueCount=issueRank(book.parentChildIssues(pat.id,children,(k,c)=>roleAllows(roles[k],c.patternId)));
       for(const alternative of n.alternates||[]) {
         if(!alternative || alternative.score.tier1!==0 || !roleAllows(roles[i],alternative.patternId)) continue;
         const trial=children.slice();trial[i]={...n,primary:alternative};
-        const count=book.parentChildIssues(pat.id,trial,(k,c)=>roleAllows(roles[k],c.patternId)).length;
+        const count=issueRank(book.parentChildIssues(pat.id,trial,(k,c)=>roleAllows(roles[k],c.patternId)));
         if(count<issueCount) { children[i]=trial[i];evidence[i]=selectedChildEvidence(evidence[i],trial[i]);issueCount=count; }
       }
     }
     const issues=book.parentChildIssues(pat.id,children,(i,c)=>roleAllows(roles[i],c.patternId));
-    violations+=issues.length;notes.push(...issues);
+    const auxNotes=issues.filter(isAuxIssue);
+    const hardIssues=issues.filter(x=>!isAuxIssue(x));
+    violations+=hardIssues.length;notes.push(...hardIssues);
+    const auxViolations=auxNotes.length;
     const pendingRoles = evidence.filter(e => e.status === 'pending').length;
-    if (!best || violations < best.violations || (violations === best.violations && pendingRoles < best.pendingRoles)) best = {children, notes, violations, evidence, pendingRoles,
+    if (!best || violations < best.violations || (violations === best.violations && (pendingRoles < best.pendingRoles
+      || (pendingRoles === best.pendingRoles && auxViolations < best.auxViolations)))) best = {children, notes, violations, auxNotes, auxViolations, evidence, pendingRoles,
       provenRoles:evidence.filter(e=>e.status==='verified').length,
+      unavailableRoles:evidence.filter(e=>e.status!=='verified' && e.dataUnavailable).length,
+      // §3.23 酌情忽略的子浪：本腿直接豁免 + 采用子结构内部已累计的豁免
+      waivedRoles:evidence.filter(e=>e.waived).length+children.reduce((n,c)=>n+((c && !c.isLeaf && c.primary && c.primary.score && c.primary.score.waivedRoles)||0),0),
       requiredRoles:roles.length};
-    if (violations === 0 && pendingRoles === 0) break;
+    if (violations === 0 && pendingRoles === 0 && auxViolations === 0) break;
   }
   return best;
 }
 
 function atResolutionBoundary(opts,depth,candles,points) {
   if(!opts.finestResolution || opts.timeframe!==opts.finestResolution || depth<1 || opts.maxDepth<=depth || points.some(p=>p.provisional)) return false;
-  const step={'15m':900,'1h':3600,'4h':14400}[opts.finestResolution]||null;
+  const step={'5m':300,'15m':900,'1h':3600,'4h':14400}[opts.finestResolution]||null;
   if(!step) return false;
   const bars=(candles||[]).slice(points[0].index,points.at(-1).index+1);
   return bars.length===points.at(-1).index-points[0].index+1 && bars.length>=2 && bars.every((c,i)=>Number.isFinite(c.high)&&Number.isFinite(c.low)&&c.high>=c.low&&(!i||c.timestamp-bars[i-1].timestamp===step));
@@ -1906,14 +2051,17 @@ function resolveParentPathRules(score,pts,children,direction,candles) {
       else if(!result.pass) failed.push({...rule,overshoot:result.overshoot});
       continue;
     }
-    const i=rule.id.includes('wave4-not-cross') || rule.id==='impulse.pattern.truncated-five-min-70-four'?3:rule.id.includes('wave2-not-retrace')?1:null;
-    const child=i==null?null:children[i] && children[i].primary;
-    if(!child || !child.validationCandles) { pendingRules.push(rule);continue; }
-    const threshold=i===3?pts[1].price:pts[0].price;
-    const childCtx={points:child.points,candles:child.validationCandles};
-    const res=rule.id==='impulse.pattern.truncated-five-min-70-four'
-      ? truncatedFifthGate(null,pts,direction==='up',{ctx:childCtx,from:child.points[0],to:child.points.at(-1)})
-      : book.pathGate(childCtx,child.points[0],child.points.at(-1),threshold,direction==='up',absLen(pts[0],pts[1]));
+    const isDiagW4 = rule.id === 'diagonal.pattern.wave4-not-retrace-100-of-3';
+    const i = isDiagW4 || rule.id.includes('wave4-not-cross') || rule.id === 'impulse.pattern.truncated-five-min-70-four'
+      ? 3 : rule.id.includes('wave2-not-retrace') ? 1 : null;
+    const child = i == null ? null : children[i] && children[i].primary;
+    if (!child || !child.validationCandles) { pendingRules.push(rule); continue; }
+    const threshold = isDiagW4 ? pts[2].price : (i === 3 ? pts[1].price : pts[0].price);
+    const refAmp = isDiagW4 ? absLen(pts[2], pts[3]) : absLen(pts[0], pts[1]);
+    const childCtx = { points: child.points, candles: child.validationCandles };
+    const res = rule.id === 'impulse.pattern.truncated-five-min-70-four'
+      ? truncatedFifthGate(null, pts, direction === 'up', { ctx: childCtx, from: child.points[0], to: child.points.at(-1) })
+      : book.pathGate(childCtx, child.points[0], child.points.at(-1), threshold, direction === 'up', refAmp);
     if(res.undetermined) pendingRules.push(rule);
     else if(!res.pass) failed.push({...rule,overshoot:res.overshoot});
   }
@@ -1921,7 +2069,7 @@ function resolveParentPathRules(score,pts,children,direction,candles) {
   return {...score,pendingRules,failed,tier1,tier2,severe:failed.filter(f=>f.overshoot>SEVERE_OVERSHOOT).length,penalized:tier1>0};
 }
 
-const SCOPE_RANK={'1w':5,'1d':4,'4h':3,'1h':2,'15m':1};
+const SCOPE_RANK={'1w':6,'1d':5,'4h':4,'1h':3,'15m':2,'5m':1};
 function coarsestBoundedScope(scopes) {
   let best=null;
   for(const scope of scopes) {
@@ -1931,6 +2079,12 @@ function coarsestBoundedScope(scopes) {
   return best;
 }
 
+// 未验证比例：较小周期数据补不上（dataUnavailable）的角色不计入分母，也不计入分子——
+// 书§3.10 要求补数据下钻验证；补不上时它对任何读法都不是证据，不得因腿数多少拉开比例。
+function pendingRatioOf(ev) {
+  const checkable=(ev.requiredRoles||0)-(ev.unavailableRoles||0);
+  return checkable>0 ? 1-(ev.provenRoles||0)/checkable : 0;
+}
 function scopedVerification(score,ev,manual,boundary) {
   if(score.tier1>0 || ev.violations>0 || ev.evidence.some(e=>e.status==='invalid')) return 'invalid';
   if(manual.sourceIncomplete || score.pendingRules && score.pendingRules.length || score.deferred && score.deferred.length) return 'pending';
@@ -2071,7 +2225,7 @@ function decompose(segFine, candles, allowedRoles, depth, opts) {
     const ev = boundary ? {
       children:legFines.map((fine,i)=>({...leafNode(fine,pat.childRoles[i],opts.timeframe),resolutionBoundary:true})),
       evidence:pat.childRoles.map((role,i)=>({status:'resolution_boundary',role,legLabel:waveLabelsFor(pat.id)[i],reason:'§3.23最细分辨率工程豁免：不证明该子角色',sourceTimeframe:opts.timeframe})),
-      violations:0,notes:[],pendingRoles:pat.childRoles.length,provenRoles:0,requiredRoles:pat.childRoles.length,
+      violations:0,notes:[],auxNotes:[],auxViolations:0,pendingRoles:pat.childRoles.length,provenRoles:0,requiredRoles:pat.childRoles.length,
     } : evaluateChildRoles(pat, legFines, candles, depth, opts);
     const children = ev.children;
     score=resolveParentPathRules(score,pts,children,direction,candles);
@@ -2102,11 +2256,16 @@ function decompose(segFine, candles, allowedRoles, depth, opts) {
     const alternates24 = alternationHit(candidate);
     const guideHits = alternates24 ? { ...score.guideHits, pattern: score.guideHits.pattern + 1 } : score.guideHits;
     const hits = alternates24 ? [...score.hits, { id: 'impulse.guide.alternation-2-4', desc: '2浪与4浪陡直/横向交替（书§1.7）', layer: 'pattern' }] : score.hits;
+    const auxNotes = [...(score.auxFailed || []), ...(ev.auxNotes || [])];
+    const isTrunc = book.isTruncated(candidate);
+    const isFailedC = book.failedC(candidate);
     candidate.score = { ...score, hits, guideHits, tier3: -hits.length, guidelineTotal: score.guidelineTotal + (pat.id === 'impulse-strict' ? 1 : 0),
-      tier1: totalTier1, tier2: totalTier2, grammarViolations, grammarNotes, tier4, incompleteness, complexity: patternComplexity(pat.id), penalized: totalTier1 > 0,
+      tier1: totalTier1, tier2: totalTier2, grammarViolations, grammarNotes, auxNotes, auxiliary: auxNotes.length, tier4, incompleteness, truncated: (isTrunc || isFailedC) ? 1 : 0, complexity: patternComplexity(pat.id), penalized: totalTier1 > 0,
       evidenceMode:!!opts.evidenceMode, pendingRoles:ev.pendingRoles,
       provenRoles:ev.provenRoles, requiredRoles:ev.requiredRoles,
-      pendingRatio:1-ev.provenRoles/ev.requiredRoles,
+      unavailableRoles:ev.unavailableRoles||0,
+      waivedRoles:ev.waivedRoles||0,
+      pendingRatio:pendingRatioOf(ev),
       verificationStatus:scopedVerification(score,ev,manual,boundary) };
     // 逐级验证下各腿可能截止于不同周期（有的 4h、有的 1h）：父级取最粗的一档，报告不夸大成更细的验证范围。
     const inheritedScope=coarsestBoundedScope([...ev.evidence.map(e=>e.verificationScope),...children.map(c=>c.primary && c.primary.verificationScope)]);
@@ -2115,7 +2274,7 @@ function decompose(segFine, candles, allowedRoles, depth, opts) {
       exemptedRoles:boundary?pat.childRoles.map((role,i)=>({role,legLabel:waveLabelsFor(pat.id)[i]})):[],
       note:boundary?'本层结构已识别；更细子角色按声明分辨率豁免，不等于无限级别验证':null};
     candidate.sourceLimitations=manual.sourceLimitations || [];
-    candidate.truncated = book.isTruncated(candidate);
+    candidate.truncated = isTrunc;
     candidate.completionStatus=book.completion(candidate);
     candidate.status=book.COMPLETION_CN[candidate.completionStatus];
     Object.defineProperty(candidate, "validationCandles", {value:candles,enumerable:false});
@@ -2303,7 +2462,15 @@ function buildCountTree(finePivots, candles, options = {}) {
       const extreme=topSpan.at(-1);
       const orthodox=finePivots.filter(p=>p.index>=start.index && p.index<=lastConfirmed.index);
       const extra=decompose(orthodox,candles,ORTHODOX_END_PATTERNS,0,{...opts,positionlessTop:true});
-      const extraPool=[extra.primary,...(extra.alternates||[])].filter(c=>c && c.points.some(p=>p.index===extreme.index));
+      const extraPool=[extra.primary,...(extra.alternates||[])]
+        .filter(c=>c && c.points.some(p=>p.index===extreme.index))
+        .map(c=>{
+          const endPrice=c.points.at(-1).price;
+          const nonExtreme=c.direction==='down' ? endPrice>extreme.price+1e-9 : endPrice<extreme.price-1e-9;
+          return nonExtreme
+            ? {...c, orthodoxNonExtreme:true, innerExtreme:extreme.price, score:{...c.score, nonExtremeEnd:1}}
+            : c;
+        });
       const pool=[tree.primary,...(tree.alternates||[]),...extraPool].filter(Boolean).sort((a,b)=>compareCandidates(a.score,b.score));
       if(pool.length) { tree={...tree,isLeaf:false,primary:pool[0],alternates:pool.slice(1)};
         topSpan=finePivots.filter(p=>p.index>=pool[0].points[0].index && p.index<=pool[0].points.at(-1).index);tree.segFine=topSpan;
@@ -2343,20 +2510,11 @@ function buildCountTree(finePivots, candles, options = {}) {
   // track-live-swing-extreme：进行中这一层补上"末枢轴之后又创的新极值"（主树/验证/排名不受影响）
   const liveFine = appendLiveExtreme(finePivots, spanLast, candles);
   tree.inProgressStruct = buildInProgressStructure(liveFine, spanLast, candles, opts);
-  tree.currentWaveStructures = buildCurrentWaveStructures(liveFine, spanLast, candles, opts);
+  const primaryPts = tree && tree.primary && Array.isArray(tree.primary.points) ? tree.primary.points : null;
+  const primaryLastLegStart = primaryPts && primaryPts.length >= 2 ? primaryPts[primaryPts.length - 2] : null;
+  tree.currentWaveStructures = buildCurrentWaveStructures(liveFine, spanLast, candles, { ...opts, primaryLastLegStart });
   tree.assessment = situationAssessment(tree, candles, liveFine);
-  const parent = deriveParentDegree(tree);
-  if (parent && parent.primary && tree.assessment && tree.assessment.bounceHyp) {
-    const h=tree.assessment.bounceHyp;
-    h.lean = parent.primary.key === 'combination' ? 'xx' : parent.primary.key === 'impulse' ? 'three' : 'b';
-    h.parentKey=parent.primary.key;
-    if (parent.primary.key === 'combination') {
-      const dir=h.structDown?1:-1;
-      const leg=retraceLeg(h,v=>v);
-      h.xx={...h.xx,targets:[0.2,0.382,0.618].map(ratio=>({ratio,price:leg.to+dir*ratio*leg.amp})),
-        down:[0.618,1,1.618].map(ratio=>({ratio,price:h.anchor-dir*ratio*h.whole})),downRef:h.whole,downRefCn:'W 浪＝整段',aftermath:'Y 浪'+(h.structDown?'下跌':'上涨')};
-    }
-  }
+  applyParentDegreeToAssessment(tree);
 
   // 框架B（rank-competing-wave-counts §3.1）：解开焊死——当前走势可能是更高级别、
   // 尚未走完的浪的内部子腿（"读法2"），而非"框架A已完成结构 + 附加反弹"。只在B真的
@@ -2385,6 +2543,8 @@ function buildCountTree(finePivots, candles, options = {}) {
       tree.counterTrendExcluded = counterB ? counterB.excluded || [] : [];
     }
   }
+  // 排名表判断"端点是否为所在区间极值"需要全量细枢轴（不进 JSON）
+  if (tree && !tree.isLeaf) Object.defineProperty(tree, 'finePivots', { value: finePivots, enumerable: false, configurable: true });
   return tree;
 }
 
@@ -2524,37 +2684,73 @@ function buildCurrentWaveStructures(finePivots, spanLast, candles, options = {})
   const leg1Fine = finePivots.slice(iStart, iExt + 1);
   const templateOpts={...options,beamK:3,maxDepth:3,cache:new Map()};
   const leg1Tree=leg1Fine.length>=2?decompose(leg1Fine,candles,[DRIVING,CORRECTIVE],0,templateOpts):null;
-  const leg1Char=leg1Tree && leg1Tree.primary ? leg1Tree.primary.klass : null;
+  const leg1Char=options.leg1CharOverride || (leg1Tree && leg1Tree.primary ? leg1Tree.primary.klass : null);
 
   const contDir = lowConfirmed ? -1 : 1; // 大势续行方向（续跌=-1 / 续涨=+1）
   const revDir = -contDir;
   const proj = (base, sign, refAmp, mults) => mults.map((m) => ({ mult: m, price: base + sign * refAmp * m }));
+  const safeProj = (base, sign, refFrom, refTo, mults) => {
+    const lin = proj(base, sign, Math.abs(refTo - refFrom), mults);
+    if (lin.every((p) => p.price > 0) || !(base > 0 && refFrom > 0 && refTo > 0)) return lin;
+    const ratio = sign > 0 ? Math.max(refFrom, refTo) / Math.min(refFrom, refTo) : Math.min(refFrom, refTo) / Math.max(refFrom, refTo);
+    return mults.map((m) => ({ mult: m, price: base * (ratio ** m), log: true }));
+  };
   const R = (v) => formatPrice(v, options.pricePrecision);
   const templates = [];
 
-  // T1 续行推动·浪③进行中（续大势）：①=进入极值前腿 ②=leg1 ③=leg2起步
+  // T1 续行/直接续跌（续大势）：若 prior 只是主树末浪内部子枢轴（如 61500 在 87395→40832 内），不再硬借
+  // prior→spanLast 当浪①；改为「直接续跌·反弹已见顶(末浪延伸)」按双腿呈现。
   if (prior) {
-    const breach = lowConfirmed ? ext.price > prior.price : ext.price < prior.price;
-    templates.push({
-      id: 'cont-impulse-3',
-      label: lowConfirmed ? '下跌推动·浪③进行中' : '上涨推动·浪③进行中',
-      tendency: lowConfirmed ? '看跌' : '看多',
-      legs: extending ? [
-        { name: '①', from: prior.price, to: spanLast.price, status: '完成' },
-        { name: '②', from: spanLast.price, to: ext.price, status: '⏳延伸中' },
-        { name: '③', from: ext.price, to: null, status: '未走' },
-      ] : [
-        { name: '①', from: prior.price, to: spanLast.price, status: '完成' },
-        { name: '②', from: spanLast.price, to: ext.price, status: '完成' },
-        { name: '③', from: ext.price, to: pbExt.price, status: '⏳进行中' },
-      ],
-      currentWave: extending ? '浪②（延伸中），之后 浪③' : '浪③（进行中）',
-      projection: proj(ext.price, contDir, amp0, [1.0, 1.618, 2.618]),
-      invalidation: { price: prior.price, reason: `浪②不得超浪①起点 ${R(prior.price)}` },
-      tier1: breach ? 1 : 0,
-      charFit: leg1Char === 'corrective' ? 1 : 0, // ②应为调整(3波)
-      deferred: ['浪③内部形态待走完再判'],
-    });
+    const primaryLegStart = options.primaryLastLegStart || null;
+    const priorIsSubPivot = !!(primaryLegStart && Number.isFinite(prior.index) && Number.isFinite(primaryLegStart.index) && prior.index > primaryLegStart.index);
+    if (priorIsSubPivot) {
+      const breach = lowConfirmed ? ext.price > primaryLegStart.price : ext.price < primaryLegStart.price;
+      const bounceName = lowConfirmed ? '反弹' : '回调';
+      const contName = lowConfirmed ? '续跌' : '续涨';
+      templates.push({
+        id: 'cont-impulse-3',
+        directContinuation: true,
+        label: lowConfirmed ? '直接续跌·反弹已见顶(末浪延伸)' : '直接续涨·回调已见底(末浪延伸)',
+        tendency: lowConfirmed ? '看跌' : '看多',
+        legs: extending ? [
+          { name: bounceName, from: spanLast.price, to: ext.price, status: '⏳延伸中' },
+          { name: contName, from: ext.price, to: null, status: '未走' },
+        ] : [
+          { name: bounceName, from: spanLast.price, to: ext.price, status: '完成' },
+          { name: contName, from: ext.price, to: pbExt.price, status: '⏳进行中' },
+        ],
+        currentWave: extending ? `${bounceName}（延伸中），之后${contName}` : `${contName}（进行中）`,
+        projection: safeProj(ext.price, contDir, primaryLegStart.price, spanLast.price, [0.618, 1.0, 1.618]),
+        invalidation: (breach || extending)
+          ? { price: primaryLegStart.price, reason: `${bounceName}不得越过末浪起点 ${R(primaryLegStart.price)}` }
+          : { price: ext.price, reason: `${lowConfirmed ? '站上' : '跌破'} ${R(ext.price)} 则${lowConfirmed ? '反弹未见顶、直接续跌' : '回调未见底、直接续涨'}暂证伪` },
+        tier1: breach ? 1 : 0,
+        charFit: leg1Char === 'corrective' ? 1 : 0, // 反弹应为调整(3波)
+        deferred: [`${contName}腿内部形态待走完再判`],
+      });
+    } else {
+      const breach = lowConfirmed ? ext.price > prior.price : ext.price < prior.price;
+      templates.push({
+        id: 'cont-impulse-3',
+        label: lowConfirmed ? '下跌推动·浪③进行中' : '上涨推动·浪③进行中',
+        tendency: lowConfirmed ? '看跌' : '看多',
+        legs: extending ? [
+          { name: '①', from: prior.price, to: spanLast.price, status: '完成', preSpan: true },
+          { name: '②', from: spanLast.price, to: ext.price, status: '⏳延伸中' },
+          { name: '③', from: ext.price, to: null, status: '未走' },
+        ] : [
+          { name: '①', from: prior.price, to: spanLast.price, status: '完成', preSpan: true },
+          { name: '②', from: spanLast.price, to: ext.price, status: '完成' },
+          { name: '③', from: ext.price, to: pbExt.price, status: '⏳进行中' },
+        ],
+        currentWave: extending ? '浪②（延伸中），之后 浪③' : '浪③（进行中）',
+        projection: safeProj(ext.price, contDir, prior.price, spanLast.price, [1.0, 1.618, 2.618]),
+        invalidation: { price: prior.price, reason: `浪②不得超浪①起点 ${R(prior.price)}` },
+        tier1: breach ? 1 : 0,
+        charFit: leg1Char === 'corrective' ? 1 : 0, // ②应为调整(3波)
+        deferred: ['浪③内部形态待走完再判'],
+      });
+    }
   }
 
   // T2 连接浪/B·中继（先反弹后续大势）：a=leg1 b=leg2进行中 c=投影(反弹方向)
@@ -2667,7 +2863,11 @@ function buildCurrentWaveStructures(finePivots, spanLast, candles, options = {})
   // 设上限。
   for(const tpl of templates) {
     tpl.scenarioOnly=true;tpl.completionStatus=tpl.tier1>0?'invalidated':'forming';tpl.evidence=[];
-    const structuralRoles=tpl.id==='connector-bx' ? [ROLE_IMPULSE_LEADING,CORRECTIVE,ROLE_IMPULSE_ENDING] : [ROLE_IMPULSE_LEADING,ROLE_NON_TRIANGLE,ROLE_IMPULSE,CORRECTIVE,ROLE_IMPULSE_ENDING];
+    const structuralRoles = tpl.directContinuation
+      ? [CORRECTIVE, ROLE_IMPULSE]
+      : tpl.id === 'connector-bx'
+        ? [ROLE_IMPULSE_LEADING, CORRECTIVE, ROLE_IMPULSE_ENDING]
+        : [ROLE_IMPULSE_LEADING, ROLE_NON_TRIANGLE, ROLE_IMPULSE, CORRECTIVE, ROLE_IMPULSE_ENDING];
     // Identify exact source pivots in chronological order; absent endpoints stay unknown.
     let cursor=0;
     for(let i=0;i<tpl.legs.length;i++) {
@@ -2682,14 +2882,15 @@ function buildCurrentWaveStructures(finePivots, spanLast, candles, options = {})
       leg.status=checked.node && checked.node.primary?book.COMPLETION_CN[book.completion(checked.node.primary)]:'待验证';
       if(checked.evidence.status==='invalid') tpl.tier1++;
     }
-    // 软分 = 已验证腿数 + 上冲段性格契合度：已验证腿数不得覆盖性格信号，否则五浪/三波打平后只剩模板顺序
-    const verified=tpl.evidence.filter(e=>e.status==='verified').length;
+    // 软分 = spanLast 之后已验证腿数 + 上冲段性格契合度：不计入 preSpan 历史腿，避免靠多借一条前腿白拿 +1 分；已验证腿数不得覆盖性格信号
+    const verified = tpl.evidence.filter((e, i) => e.status === 'verified' && !(tpl.legs[i] && tpl.legs[i].preSpan)).length;
     tpl.soft=verified+tpl.charFit;
     tpl.softReasons=[`已验证腿 ${verified} 条`,`上冲段${charCn}，${tpl.charFit?'契合':'不契合'}本情景对首腿的要求`];
     tpl.completionStatus=tpl.tier1>0?'invalidated':'forming';
   }
 
-  templates.sort((a, b) => (a.tier1 - b.tier1) || (b.soft - a.soft));
+  const TPL_TIE_ORDER = { 'connector-bx': 0, 'reverse-impulse-2': 1, 'reverse-impulse-5': 2, 'cont-impulse-3': 3 };
+  templates.sort((a, b) => (a.tier1 - b.tier1) || (b.soft - a.soft) || ((TPL_TIE_ORDER[a.id] ?? 9) - (TPL_TIE_ORDER[b.id] ?? 9)));
   const seen = new Set();
   const ranked = [];
   for (const tpl of templates) {
@@ -2698,7 +2899,11 @@ function buildCurrentWaveStructures(finePivots, spanLast, candles, options = {})
     ranked.push({...tpl,verificationStatus:tpl.tier1>0?'invalid':'pending'});
     if (ranked.length >= CUR_RANKED_MAX) break;
   }
-  const pivotRef = (p) => ({ price: p.price, type: p.type, timestamp: p.timestamp });
+  const pivotRef = (p) => {
+    const ref = { price: p.price, type: p.type, timestamp: p.timestamp };
+    if (p.provisional) Object.defineProperty(ref, 'provisional', { value: true, enumerable: false, configurable: true });
+    return ref;
+  };
   return {
     spanLast: spanLast.price, ext: ext.price, now: now.price,
     rallyStart: pivotRef(spanLast), swingExtreme: pivotRef(ext),
@@ -2717,7 +2922,8 @@ function renderInProgressText(ips, pricePrecision) {
   const L = [];
   const charCn = ips.swingChar === 'driving' ? '内部五浪(偏推动)'
     : ips.swingChar === 'corrective' ? '内部三波(偏调整)' : '内部结构待明';
-  L.push(`⏳ 进行中结构（未确认）｜上冲/下跌段极值 ${px(ips.swingExtreme.price)}｜${charCn}｜失效点 ${px(ips.invalidation)}`);
+  const dirSeg = ips.structUp == null ? '上冲/下跌' : (ips.structUp ? '上冲' : '下跌');
+  L.push(`⏳ 进行中结构（未确认）｜${dirSeg}段极值 ${px(ips.swingExtreme.price)}｜${charCn}｜失效点 ${px(ips.invalidation)}`);
   if (ips.upTree) L.push(renderTreeText(ips.upTree, 0, pricePrecision));
   if (ips.pullback) {
     const pb = ips.pullback;
@@ -2739,6 +2945,7 @@ function serializeInProgress(ips) {
     structDir: ips.structUp ? 'up' : 'down',
     swingExtreme: pt(ips.swingExtreme),
     swingCharacter: ips.swingChar, // 'driving'(五浪) | 'corrective'(三波) | null
+    ...(ips.swingSubDegree ? { swingSubDegree: ips.swingSubDegree } : {}),
     invalidation: ips.invalidation,
     upStructure: ips.upTree ? serializeNode(ips.upTree, 0, null) : null,
     currentPullback: ips.pullback ? {
@@ -2965,16 +3172,15 @@ function renderTopLevelReadings(topLevel, precision, opts) {
   return require('./top-level-readings').renderTopLevelReadings(module.exports, topLevel, precision, opts);
 }
 
-// 默认 md 的大级别背景只给一段大白话（不出 §3.3 / 级别阶梯 / 顶层读法等术语），全文在 JSON 与 --verbose
+// 默认 md 的大级别背景先给一段大白话（不出 §3.3 / 级别阶梯 / 顶层读法等术语），详细推算过程在下方二级 <details> 折叠展示
 function renderHigherDegreePlain(background, precision) {
   const L = ['## 大级别背景（一句话）', ''];
-  const tail = '推算过程见 `--verbose`。';
   const l = background && background.available && background.ladder && background.ladder[0];
   if (!background || !background.available) {
     L.push(`本次没有生成大级别背景（${background ? background.reason : '未提供背景'}）。`, '');
     return L.join('\n');
   }
-  if (!l || !l.windowMove) { L.push(`没有找到可对比的前一段走势。${tail}`, ''); return L.join('\n'); }
+  if (!l || !l.windowMove) { L.push('没有找到可对比的前一段走势。', ''); return L.join('\n'); }
   const px = (v) => formatPrice(v, precision);
   const ym = (ts) => new Date(ts * 1000).toISOString().slice(0, 7);
   const pct = (v) => (v == null ? '—' : `${(v * 100).toFixed(0)}%`);
@@ -2991,7 +3197,45 @@ function renderHigherDegreePlain(background, precision) {
   else if (s33.absoluteExceeds) body = `${head}，${inner ? '比那次回调更深' : '已经超过前段内部任何回调'}——那段大${prior}大概率已经走完，现在处在更大一级的调整里。`
     + `所以 ${px(winEnd)} 之后的走势，要么只是大调整中途的${up ? '反弹（之后还会再跌）' : '回落（之后还会再涨）'}，要么是新一轮${prior}的开始。`;
   else body = `${head}，没超过那次回调——那段${prior}可能还没走完，这轮${move}更像它中途的一次回调。`;
-  L.push(`${body}${tail}`, '');
+  if (!l.zero && l.start.price > 0 && l.end.price > 0 && winEnd > 0) {
+    const ampLin = Math.abs(l.end.price - l.start.price);
+    const linRet = ampLin > 0 ? Math.abs(l.end.price - winEnd) / ampLin : null;
+    const logDen = Math.abs(Math.log(l.start.price / l.end.price));
+    const logRet = logDen > 0 ? Math.abs(Math.log(winEnd / l.end.price)) / logDen : null;
+    if (linRet != null && linRet > 0 && linRet < 1) {
+      const fold = Math.max(l.start.price, l.end.price) / Math.min(l.start.price, l.end.price);
+      const beyond = (p) => (up ? (p < winEnd && p > l.start.price) : (p > winEnd && p < l.start.price));
+      const pctLabel = (r) => `${Number((r * 100).toFixed(1))}%`;
+      const rawRefs = [];
+      const linSign = up ? -1 : 1;
+      const linRatios = fold >= 2 ? [0.618, 0.786] : [0.382, 0.5, 0.618, 0.786];
+      for (const r of linRatios) {
+        const p = l.end.price + linSign * ampLin * r;
+        if (beyond(p)) rawRefs.push({ price: p, label: fold >= 2 ? `线性 ${pctLabel(r)}` : pctLabel(r) });
+      }
+      if (fold >= 2 && logRet != null) {
+        for (const r of [0.382, 0.5, 0.618, 0.786]) {
+          const p = l.end.price * ((l.start.price / l.end.price) ** r);
+          if (beyond(p)) rawRefs.push({ price: p, label: `对数 ${pctLabel(r)}` });
+        }
+      }
+      rawRefs.sort((a, b) => (up ? b.price - a.price : a.price - b.price));
+      const refs = [];
+      for (const item of rawRefs) {
+        const prevRef = refs[refs.length - 1];
+        if (prevRef && Math.abs(prevRef.price - item.price) / Math.max(Math.abs(item.price), 1) <= LADDER_MERGE_TOL) continue;
+        refs.push(item);
+        if (refs.length >= 3) break;
+      }
+      const curRetText = fold >= 2 && logRet != null
+        ? `已回撤 ${pct(linRet)}（线性）/ ${pct(logRet)}（对数）`
+        : `已回撤 ${pct(linRet)}`;
+      body += refs.length
+        ? `按前段大${prior} ${px(l.start.price)}→${px(l.end.price)} 衡量，${px(winEnd)} ${curRetText}；${up ? '若继续深调，下方参考回撤位在' : '若继续反弹，上方参考回撤位在'} ${refs.map((x) => `${px(x.price)}（${x.label}）`).join('、')}（仅比例参考，非必到）。`
+        : `按前段大${prior} ${px(l.start.price)}→${px(l.end.price)} 衡量，${px(winEnd)} ${curRetText}。`;
+    }
+  }
+  L.push(body, '');
   return L.join('\n');
 }
 
@@ -3349,7 +3593,7 @@ function buildHigherDegreeReading({ split, patterns, combinationReading, fiveWav
 // 读法三（⏳ 腿已在回撤真低点走完）：摆动极值 → 回撤真低点整段即轴②该进行中腿本身，真低点之后的反弹是下一腿的开头
 // （轴②下一腿投影本就从这里起量）。与读法一并列：只在读法一成立且未跌破 (a) 终点时给出——跌破后真低点已换。
 // 否定：跌破真低点；与读法一的区分：下一腿须五浪，读法一的 (b)/(x) 须三波。
-function buildCompletedReading({ hd, patterns, roles, fiveWave } = {}) {
+function buildCompletedReading({ hd, patterns, roles, fiveWave, recentFiveWave } = {}) {
   if (!hd || hd.state === 'broken') return null;
   const forms = (patterns || []).map((p) => p && p.label).filter((l) => l && !/三角/.test(l)).slice(0, 4);
   if (!forms.length) return null;
@@ -3369,10 +3613,12 @@ function buildCompletedReading({ hd, patterns, roles, fiveWave } = {}) {
   return {
     legEnd: hd.aEnd, extreme: hd.extreme, bounce: hd.bounce, forms,
     invalidation: hd.aEnd.price, line70: hd.line70, regularCap: hd.regularCap,
-    nextLegs: (roles || []).map((r) => ({ rank: r.rank, label: r.label, legCn: r.legCn, nextLeg: r.next.legName, projection: r.next.projection })),
+    nextLegs: (roles || []).filter((r) => !isContinuationRole(r)).map((r) => ({ rank: r.rank, label: r.label, legCn: r.legCn, nextLeg: r.next.legName, projection: r.next.projection })),
     zigzagA,
     // 整段若为五浪（单锯齿的 (a)），⏳腿未走完，本读法不成立（pullback-internal-roles）
     fiveWaveRisk: !!(Array.isArray(fiveWave) && fiveWave.length),
+    fiveWaveVerified: !!(recentFiveWave && recentFiveWave.verified),
+    fiveWaveTf: recentFiveWave ? recentFiveWave.tf : null,
   };
 }
 
@@ -3394,6 +3640,7 @@ const AXIS2_ROLE_RULES = {
     formsCn: '须为五浪驱动', mustDrive: true, aRatioTypical: null, refs: [],
   },
 };
+const isContinuationRole = (r) => !!(r && (r.id === 'cont-impulse-3' || r.role === 'impulse-3' || r.role === 'continuation'));
 
 /**
  * 本回撤在轴②存活情景中的身份对照（D2）：只认 tier1=0、且 ⏳ 腿从摆动极值起步的情景；T4 的 ⏳ 腿是 ④→极值的 ⑤，
@@ -3435,14 +3682,18 @@ function buildAxis2Roles(cws, { candles, aEnd, internalForms } = {}) {
       refFrom: cws.rallyStart.price, refTo: cws.swingExtreme.price, refAmp,
       typicalPrices: rule.aRatioTypical.map((m) => cws.swingExtreme.price + back * m * refAmp),
     } : null;
-    // 只做可判的形态相容：浪③须五浪，而回撤内部拆出的都是调整形态
-    const conflict = rule.mustDrive && Array.isArray(internalForms) && internalForms.length ? '回撤内部读成三波调整，与浪③须为五浪不符' : null;
+    // 只做可判的形态相容：浪③须五浪，而回撤内部拆出的都是调整形态（直接续跌腿不强求五浪）
+    const direct = !!s.directContinuation;
+    const roleKind = direct ? 'continuation' : rule.role;
+    const roleLegCn = direct ? (live.name === '续涨' ? '续涨腿' : '续跌腿') : rule.legCn;
+    const formsText = direct ? '顺大势续行腿（常为推动/锯齿）' : rule.formsCn;
+    const conflict = !direct && rule.mustDrive && Array.isArray(internalForms) && internalForms.length ? '回撤内部读成三波调整，与浪③须为五浪不符' : null;
     out.roles.push({
-      rank: i + 1, id: s.id, label: s.label, tendency: s.tendency, role: rule.role, legCn: rule.legCn, refCn: rule.refCn,
+      rank: i + 1, id: s.id, label: s.label, tendency: s.tendency, role: roleKind, legCn: roleLegCn, refCn: rule.refCn,
       priceLimit: rule.touchAllowed == null ? null : { price: cws.rallyStart.price, touchAllowed: rule.touchAllowed },
-      time, aRatio, forms: { text: rule.formsCn, conflict },
+      time, aRatio, forms: { text: formsText, conflict },
       next: next ? { legName: legCn(next.name), projection: (s.projection || []).map((p) => p.price) }
-        : { legName: `${rule.legCn}目标`, projection: (s.projection || []).map((p) => p.price) },
+        : { legName: direct ? `${live.name}目标` : `${rule.legCn}目标`, projection: (s.projection || []).map((p) => p.price) },
       refs: rule.refs,
     });
   });
@@ -3652,17 +3903,24 @@ function buildReboundConfirmation({ candles, fine, swingExtreme, finerFine = nul
 // 取数（D1）：主周期 ≤1h 直接用主周期；否则取 1h（超 3000 根改 4h），1h 时再取末段起点至今的 15m 找最早信号。
 const REBOUND_TFS = { ...TIMEFRAMES, '15m': { fetchGranularity: 900, aggregate: 'none' } };
 async function loadReboundConfirmation(ctx, swingExtreme, fetchFn) {
-  const { product, mainTf, finePivots, candles, endTs } = ctx;
+  const { product, mainTf, finePivots, candles, endTs, recentSub } = ctx;
   const endMs = endTs * 1000 + 1000;
   let src;
   if (['1h', '5m'].includes(mainTf)) {
     src = { tf: mainTf, candles: candles.filter((c) => c.timestamp >= swingExtreme.timestamp), fine: finePivots.filter((p) => p.timestamp >= swingExtreme.timestamp) };
+  } else if (recentSub && recentSub.tf === '1h' && Array.isArray(recentSub.candles) && recentSub.candles.length >= 2) {
+    src = {
+      tf: '1h',
+      candles: recentSub.candles.filter((c) => c.timestamp >= swingExtreme.timestamp),
+      fine: (recentSub.fine || []).filter((p) => p.timestamp >= swingExtreme.timestamp),
+    };
   } else {
     const tf = (endMs / 1000 - swingExtreme.timestamp) / 3600 > 3000 ? '4h' : '1h';
     const loaded = await loadCandlesAndPivots(product, tf, new Date(swingExtreme.timestamp * 1000), new Date(endMs), fetchFn);
     if (!loaded || loaded.candles.length < 2) return null;
     src = { tf, candles: loaded.candles, fine: loaded.fine };
   }
+  if (!src || src.candles.length < 2) return null;
   const draft = buildReboundConfirmation({ ...src, swingExtreme });
   const finerTf = src.tf === '1h' ? '15m' : null;
   const fl = draft && draft.lines.find((l) => l.key === 'finalLeg');
@@ -3672,6 +3930,153 @@ async function loadReboundConfirmation(ctx, swingExtreme, fetchFn) {
     if (r && r.fine && r.fine.length) return buildReboundConfirmation({ ...src, swingExtreme, finerFine: r.fine, finerTf });
   } catch (e) { /* 15m 只是最早信号那一行，取不到就省掉 */ }
   return draft;
+}
+
+const MAIN_BAR_SEC = { '1y': 366 * 86400, '1m': 31 * 86400, '1w': 7 * 86400, '1d': 86400, '4h': 14400, '1h': 3600, '15m': 900, '5m': 300 };
+
+// 从子级别枢轴序列中切出「起点极值 → 至今最新异型枢轴」（默认标末点 provisional: true，交给通用引擎 gate-extending-final-leg-rules 拆解在建末浪）
+function sliceSwingSpan(fine, structUp, { markProvisional = true } = {}) {
+  if (!Array.isArray(fine) || fine.length < 2) return [];
+  const startType = structUp ? 'L' : 'H';
+  const pickIdx = (arr, from, type, pickMax) => {
+    let best = -1;
+    for (let i = from; i < arr.length; i += 1) {
+      if (type && arr[i].type !== type) continue;
+      if (best < 0 || (pickMax ? arr[i].price > arr[best].price : arr[i].price < arr[best].price)) best = i;
+    }
+    return best;
+  };
+  let iStart = pickIdx(fine, 0, startType, !structUp);
+  if (iStart < 0) iStart = pickIdx(fine, 0, null, !structUp);
+  if (iStart < 0 || iStart >= fine.length - 1) return [];
+  const span = fine.slice(iStart);
+  while (span.length > 2 && span[span.length - 1].type === span[0].type) span.pop();
+  if (span.length < 2 || span[span.length - 1].type === span[0].type) return [];
+  if (markProvisional) {
+    const last = span[span.length - 1];
+    span[span.length - 1] = { ...last, provisional: true };
+  }
+  return span;
+}
+
+// 用通用 decompose() 对极值起步至今整段（如 40832.87 → 今）拆解五浪推动与三波调整合法候选（纯函数，离线可测）
+function analyzeSwingSubDegree(fine, candles, structUp, tfKey, options = {}) {
+  const spanFine = sliceSwingSpan(fine, structUp, { markProvisional: options.liveEdge !== false });
+  if (spanFine.length < 2) return null;
+  const subOpts = { beamK: 5, maxDepth: 2, cache: new Map() };
+  const drvTree = spanFine.length >= MIN_POINTS[DRIVING] ? decompose(spanFine, candles, [DRIVING], 0, subOpts) : null;
+  const corTree = spanFine.length >= MIN_POINTS[CORRECTIVE] ? decompose(spanFine, candles, [CORRECTIVE], 0, subOpts) : null;
+  const extractLegal = (t) => {
+    if (!t) return [];
+    const seen = new Set();
+    const out = [];
+    for (const c of [t.primary, ...(t.alternates || [])].filter(Boolean)) {
+      if (!c.score || c.score.tier1 !== 0) continue;
+      const key = `${c.patternId}|${c.points.map((p) => p.price).join(',')}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        klass: c.klass,
+        patternId: c.patternId,
+        label: c.manual.label.replace(/；专章待补/g, ''),
+        legLabels: waveLabelsFor(c.patternId),
+        points: c.points.map((p) => ({ price: p.price, timestamp: p.timestamp, type: p.type })),
+        tier1: c.score.tier1,
+      });
+      if (out.length >= 2) break;
+    }
+    return out;
+  };
+  const driving = extractLegal(drvTree);
+  const corrective = extractLegal(corTree);
+  const verdict = driving.length && corrective.length ? 'both'
+    : driving.length ? 'driving'
+    : corrective.length ? 'corrective'
+    : 'unclear';
+  return {
+    tf: tfKey,
+    drilled: true,
+    structUp: !!structUp,
+    from: { price: spanFine[0].price, timestamp: spanFine[0].timestamp, type: spanFine[0].type },
+    to: { price: spanFine[spanFine.length - 1].price, timestamp: spanFine[spanFine.length - 1].timestamp, type: spanFine[spanFine.length - 1].type },
+    finalProvisional: !!spanFine[spanFine.length - 1].provisional,
+    pivotCount: spanFine.length,
+    verdict,
+    driving,
+    corrective,
+  };
+}
+
+// 当主周期「极值起步段」枢轴不足（swingChar 为空）时，自动下钻 4h → 1h 拆解其内部五浪/三波候选
+async function enrichCurrentSwing(tree, ctx, fetchFn) {
+  const ips = tree && tree.inProgressStruct;
+  if (!ips || ips.swingChar || !ips.rallyStart || !ips.swingExtreme || typeof fetchFn !== 'function') return null;
+  const mainIdx = TF_LADDER.indexOf(ctx.mainTf);
+  const candidates = ['4h', '1h'].filter((tf) => TF_LADDER.indexOf(tf) > mainIdx);
+  if (!candidates.length) return null;
+  const fromTs = ips.rallyStart.timestamp;
+  const barSec = MAIN_BAR_SEC[ctx.mainTf] || 86400;
+  const swingEndTs = ips.swingExtreme.timestamp + barSec;
+  const toTs = ips.pullback
+    ? (Number.isFinite(ctx.endTs) ? ctx.endTs : Math.max(swingEndTs, ips.pullback.to.timestamp + barSec))
+    : (Number.isFinite(ctx.endTs) ? Math.min(ctx.endTs, swingEndTs) : swingEndTs);
+  if (!(toTs > fromTs)) return null;
+
+  let best = null;
+  for (const tfKey of candidates) {
+    if (tfKey === '1h' && (toTs - fromTs) / 3600 > 3000) continue;
+    // eslint-disable-next-line no-await-in-loop
+    const loaded = await loadCandlesAndPivots(ctx.product, tfKey, new Date(fromTs * 1000), new Date(toTs * 1000), fetchFn);
+    if (!loaded || !loaded.fine || loaded.fine.length < 2) continue;
+    const res = analyzeSwingSubDegree(loaded.fine, loaded.candles, ips.structUp, tfKey);
+    if (!res) continue;
+    best = res;
+    if (res.pivotCount >= MIN_POINTS[DRIVING]) break;
+  }
+  if (!best) return null;
+  ips.swingSubDegree = best;
+  return best;
+}
+
+// 把下钻子级别（4h/1h）定位到的更深回撤真极值同步回写到轴②（进行腿终点、下一腿投影起点与硬失效判定），
+// 消除「轴②表格按日线极值、下方细化按 4h/1h 真极值」的不一致。
+function syncPullbackExtremeToCws(cws, structureLow, { structUp = true } = {}) {
+  if (!cws || cws.extending || !cws.pullbackExtreme || !structureLow || !Number.isFinite(structureLow.price)) return false;
+  const deeper = structUp ? structureLow.price < cws.pullbackExtreme.price : structureLow.price > cws.pullbackExtreme.price;
+  if (!deeper) return false;
+  cws.pullbackExtreme = {
+    price: structureLow.price,
+    type: structUp ? 'L' : 'H',
+    timestamp: structureLow.timestamp,
+    ...(structureLow.tf ? { tf: structureLow.tf } : {}),
+  };
+  const amp1 = Math.abs(cws.ext - cws.spanLast);
+  const revDir = structUp ? 1 : -1;
+  for (const st of cws.structures || []) {
+    const live = (st.legs || []).find((l) => l.status === '⏳进行中' && l.from === cws.ext);
+    if (!live) continue;
+    live.to = structureLow.price;
+    const next = (st.legs || []).find((l) => l.status === '未走');
+    if (next) {
+      next.from = structureLow.price;
+      if ((st.id === 'connector-bx' || st.id === 'reverse-impulse-2') && amp1 > 0) {
+        st.projection = (st.projection || []).map((p) => ({ ...p, price: structureLow.price + revDir * amp1 * p.mult }));
+      }
+    }
+    if (st.tier1 === 0) {
+      const breached = st.id === 'reverse-impulse-2'
+        ? (structUp ? structureLow.price <= cws.spanLast : structureLow.price >= cws.spanLast)
+        : st.id === 'connector-bx'
+          ? (structUp ? structureLow.price < cws.spanLast : structureLow.price > cws.spanLast)
+          : false;
+      if (breached) {
+        st.tier1 += 1;
+        st.completionStatus = 'invalidated';
+        st.verificationStatus = 'invalid';
+      }
+    }
+  }
+  return true;
 }
 
 // 编排：对进行中的高点回撤做子级别下钻 + 竞争形态 + 定级 + 联合形 + Z 投影，结果挂到 pullback.narrative
@@ -3684,14 +4089,22 @@ async function enrichCurrentPullback(tree, ctx, fetchFn) {
   const swingExtreme = ips.swingExtreme;
   const trueLowMain = pb.to; // 主级别回撤末点（当前边缘）
 
-  // 选子级别数据：主级别"已走完段"够拆就用主级别，否则下钻
+  // 选子级别数据：若已有近期精细小级别分析结果，优先采用（替代粗糙 4h 下钻，防止冲突）
+  const recentSub = ctx.recentSub || (ips && ips.pullbackRecentSub) || null;
   const iExt = finePivots.indexOf(swingExtreme);
   const mainSub = iExt >= 0 ? { tfKey: mainTf, candles, fine: finePivots.slice(iExt) } : null;
   const mainSplit = mainSub ? splitPullbackAtLow(mainSub.fine, true) : null;
   let sub = (mainSplit && mainSplit.completed.length >= MIN_POINTS[CORRECTIVE]) ? mainSub : null;
   let drilled = false;
-  if (!sub) {
-    const window = { fromTs: swingExtreme.timestamp, toTs: trueLowMain.timestamp };
+  if (recentSub && Array.isArray(recentSub.candles) && recentSub.candles.length >= 2 && Array.isArray(recentSub.fine) && recentSub.fine.length >= 2) {
+    sub = { tfKey: recentSub.tf, candles: recentSub.candles, fine: recentSub.fine };
+    drilled = true;
+  } else if (!sub) {
+    const barSec = MAIN_BAR_SEC[mainTf] || 86400;
+    const toTs = Number.isFinite(ctx.endTs)
+      ? Math.max(trueLowMain.timestamp, ctx.endTs)
+      : trueLowMain.timestamp + barSec;
+    const window = { fromTs: swingExtreme.timestamp, toTs };
     const d = await drillPullback(product, mainTf, window, fetchFn, { refresh: ctx.refresh });
     if (d && d.fine.length >= 2) { sub = d; drilled = true; }
   }
@@ -3716,7 +4129,14 @@ async function enrichCurrentPullback(tree, ctx, fetchFn) {
       narrative.structureLine = split.trueLow.price;
       narrative.structureLow = { price: split.trueLow.price, timestamp: split.trueLow.timestamp, tf: sub.tfKey };
       const { patterns, comboCand, fiveWave } = analyzePullbackCompleted(split.completed, sub.candles);
-      narrative.subDegree = { tf: sub.tfKey, drilled, rankedPatterns: patterns, fiveWavePatterns: fiveWave || [] };
+      const mergedFiveWave = Array.isArray(fiveWave) ? fiveWave.slice() : [];
+      if (recentSub && recentSub.verifiedFiveWave) {
+        const vw = recentSub.verifiedFiveWave;
+        const idx = mergedFiveWave.findIndex((x) => x.patternId === vw.patternId);
+        if (idx >= 0) mergedFiveWave[idx] = { ...mergedFiveWave[idx], verified: vw.verified, verifyTf: vw.verifyTf };
+        else mergedFiveWave.unshift(vw);
+      }
+      narrative.subDegree = { tf: sub.tfKey, drilled, rankedPatterns: patterns, fiveWavePatterns: mergedFiveWave };
       const combo = readCombination(comboCand, split.trueLow, split.bounceExtreme);
       if (combo) {
         narrative.combinationReading = { legs: combo.legs, xxRetracePct: combo.xxRetracePct };
@@ -3724,7 +4144,7 @@ async function enrichCurrentPullback(tree, ctx, fetchFn) {
         const wAmp = wLeg ? Math.abs(wLeg.from - wLeg.to) : null;
         zInputs = [wAmp, combo.yAmp, split.trueLow.price, split.bounceExtreme.price];
       }
-      narrative.higherDegree = buildHigherDegreeReading({ split, patterns, combinationReading: narrative.combinationReading, fiveWave });
+      narrative.higherDegree = buildHigherDegreeReading({ split, patterns, combinationReading: narrative.combinationReading, fiveWave: mergedFiveWave });
     }
   }
 
@@ -3742,6 +4162,9 @@ async function enrichCurrentPullback(tree, ctx, fetchFn) {
   // 身份、约束与去向取自轴②（pullback-anchored-to-axis2）；轴②极值与本回撤高点不是同一点时不硬套
   const cws = tree.currentWaveStructures;
   const sameSwing = cws && cws.ext === swingExtreme.price;
+  if (sameSwing && narrative.structureLow) {
+    syncPullbackExtremeToCws(cws, narrative.structureLow, { structUp: ips.structUp });
+  }
   const hd = narrative.higherDegree;
   const roleData = sameSwing ? buildAxis2Roles(cws, {
     candles, aEnd: hd ? hd.aEnd : narrative.structureLow,
@@ -3752,6 +4175,7 @@ async function enrichCurrentPullback(tree, ctx, fetchFn) {
   narrative.completedReading = buildCompletedReading({
     hd, patterns: narrative.subDegree ? narrative.subDegree.rankedPatterns : null, roles: roleData.roles,
     fiveWave: narrative.subDegree ? narrative.subDegree.fiveWavePatterns : null,
+    recentFiveWave: recentSub && recentSub.verifiedFiveWave ? recentSub.verifiedFiveWave : null,
   });
   narrative.axis2CharMismatch = !!(cws && ips.swingChar && cws.leg1Char && ips.swingChar !== cws.leg1Char);
   narrative.retraceLevels = retraceLevelsWithConfluence(pb.fibTargets, narrative.zwaveTargets);
@@ -3800,9 +4224,10 @@ function pullbackAftermath(nr, n) {
   const upgradeLine = nr.upgradeLine ?? lv.upgradeLine;
   const hasUpgrade = lv.exceeds != null && Number.isFinite(upgradeLine);
   const roles = nr.axis2Roles || [];
-  const afterUpgrade = hasUpgrade ? pullbackAfterUpgrade(lv, roles, n) : null;
+  const pbRoles = roles.filter((r) => !isContinuationRole(r));
+  const afterUpgrade = hasUpgrade ? pullbackAfterUpgrade(lv, pbRoles, n) : null;
   const head = '两路 **(z) 浪走完即 ⏳(进行中)腿走完**';
-  const ending = !hasUpgrade ? `${head}，之后按轴②：${axis2NextLegsCn(roles, n)}。`
+  const ending = !hasUpgrade ? `${head}，之后按轴②：${axis2NextLegsCn(pbRoles, n)}。`
     : lv.exceeds === true ? `${head}。已跌破升级线 ${n(upgradeLine)}：${afterUpgrade.text}。`
     : `${head}：在升级线 ${n(upgradeLine)} 上方走完，仍属前段上涨内部的子浪调整、上冲延续；跌破升级线 ${n(upgradeLine)} 则${afterUpgrade.text}。`;
   return { afterUpgrade, ending };
@@ -3998,7 +4423,8 @@ function renderPullbackLegDetail(nr, pricePrecision, { md = false, verbose = fal
   const n = (v) => (Number.isFinite(v) ? formatPrice(v, pricePrecision) : v);
   const L = [];
   const roles = nr.axis2Roles || [];
-  const legNames = [...new Set(roles.map((r) => r.legCn))].join(' / ');
+  const pbRoles = roles.filter((r) => !isContinuationRole(r));
+  const legNames = [...new Set(pbRoles.map((r) => r.legCn))].join(' / ');
   const lv = nr.level || {};
   L.push('## 进行腿细化（⏳(进行中)腿的内部，低一级记号）');
   L.push('');
@@ -4139,7 +4565,7 @@ function extensionPlainTargets(ext) {
   return { down, trigger: ext.trigger, broken: ext.state === 'broken', targets: groups.slice(0, 2), until: first.time.until, untilForm: first.label.replace(/（.*$/, '') };
 }
 
-// 轴③「进行中腿的条件目标」默认 md：压成一两句（slim-wave-tree-report）；逐形态倍数 / 指引线 / 失效价只在 --verbose。
+// 轴③「进行中腿的条件目标」默认 md：先压成一两句（slim-wave-tree-report）；逐形态倍数 / 指引线 / 失效价在下方二级 <details> 折叠展示。
 function renderPullbackTargetsPlain(nr, pricePrecision) {
   if (!nr) return '';
   const n = (v) => formatPrice(v, pricePrecision);
@@ -4160,15 +4586,17 @@ function renderPullbackTargetsPlain(nr, pricePrecision) {
     parts.push(`若横着走（平台形），回落一段的参考位 ${hd.cTargets.map((t) => n(t.price)).join(' / ')}。`);
   }
   if (!parts.length) return '';
-  return `${parts.join('')}各形态的倍数、指引线与失效价见 \`--verbose\`。`;
+  return parts.join('');
 }
 
-// 止跌后反弹到哪算开始（rebound-start-confirmation）：默认只出价位 / 说明 / 现状与推动浪门槛；verbose 追加推算与规则。
+// 止跌后反弹到哪算开始（rebound-start-confirmation）：默认先出价位 / 说明 / 现状与推动浪门槛，推算与规则折叠在二级 <details>；verbose 直接展开。
 const REBOUND_LINE_CN = {
   finer: '最后一小段下跌里的最后一次小反弹被越过：最早的止跌信号',
   finalLeg: '最后一小段下跌结束，小级别反弹开始',
   degree: (rc, n) => `反弹超过下跌途中最大的一次反弹：${n(rc.high.price)} → ${n(rc.low.price)} 这一级下跌结束`,
-  origin: (rc, n, leg) => `整段回调结束${leg ? `（${leg} 走完）` : ''}`,
+  origin: (rc, n, leg, contCn = '') => (leg
+    ? `整段回调结束（${leg} 走完${contCn ? `；${contCn} 情景证伪` : ''}）`
+    : contCn ? `越过起点（${contCn} 情景证伪）` : '整段回调结束'),
 };
 
 function reboundSupportCn(nr) {
@@ -4199,18 +4627,56 @@ function renderReboundGateLines(rc, nr, n, tfCn) {
   return L;
 }
 
+function renderSwingSubDegree(sub, pricePrecision) {
+  if (!sub || !sub.from || !sub.to) return '';
+  const n = (v) => formatPrice(v, pricePrecision);
+  const dirCn = sub.structUp ? '从最低点反弹' : '从最高点回调';
+  const fromDate = formatPullbackDate(sub.from.timestamp, sub.tf);
+  const toDate = formatPullbackDate(sub.to.timestamp, sub.tf);
+  const fmtCand = (c) => {
+    const legs = [];
+    for (let i = 0; i < c.points.length - 1; i += 1) {
+      const lbl = (c.legLabels && c.legLabels[i]) || String(i + 1);
+      const tail = sub.finalProvisional && i === c.points.length - 2 ? '⏳(进行中)' : '';
+      legs.push(`(${lbl}) ${n(c.points[i].price)}→${n(c.points[i + 1].price)}${tail}`);
+    }
+    return `**${c.label}**（${legs.join(' ｜ ')}）`;
+  };
+  const verdictMap = {
+    both: `**五浪与三波两种读法目前都合规**（不能单凭这段${sub.structUp ? '上冲' : '下跌'}定性转势或中继，需结合后续回撤与突破确认）`,
+    driving: '**偏五浪（推动/楔形）**（支持潜在转势或更大一级首段，仍需后续回撤不破起点确认）',
+    corrective: `**偏三波（调整形态）**（更偏中继${sub.structUp ? '反弹' : '回调'}，非独立新趋势）`,
+    unclear: '**子级别也暂未拆出无违规结构**（样本或波段仍不足，形态待明）',
+  };
+  const L = [
+    `## ${dirCn}的内部浪型（${n(sub.from.price)} → ${n(sub.to.price)}，下钻 ${sub.tf}）`,
+    '',
+    `> 主周期跨度较短拆不出子浪，自动下钻 **${sub.tf}** 拆解极值起步至今（${n(sub.from.price)} @ ${fromDate} → ${n(sub.to.price)} @ ${toDate}）；仅作子级别结构参考，不改变主周期排名。`,
+    '',
+    `结论：${verdictMap[sub.verdict] || verdictMap.unclear}。`,
+  ];
+  if (sub.driving && sub.driving.length) L.push(`- **按五浪（偏推动 / 潜在转势或首段）**：${sub.driving.map(fmtCand).join('；或 ')}`);
+  if (sub.corrective && sub.corrective.length) L.push(`- **按三波（偏调整 / 中继${sub.structUp ? '反弹' : '回调'}）**：${sub.corrective.map(fmtCand).join('；或 ')}`);
+  L.push('');
+  return L.join('\n');
+}
+
 function renderReboundConfirmation(nr, pricePrecision, { verbose = false } = {}) {
   const rc = nr && nr.reboundConfirmation;
   if (!rc || !rc.lines || !rc.lines.length) return '';
   const n = (v) => formatPrice(v, pricePrecision);
   const day = (ts, tf) => formatPullbackDate(ts, tf || rc.tf);
-  const leg = [...new Set((nr.axis2Roles || []).map((r) => r.legCn))].join(' / ');
+  const allRoles = nr.axis2Roles || [];
+  const pbRoles = allRoles.filter((r) => !isContinuationRole(r));
+  const contRoles = allRoles.filter(isContinuationRole);
+  const leg = [...new Set(pbRoles.map((r) => r.legCn))].join(' / ');
+  const contCn = [...new Set(contRoles.map((r) => r.legCn))].join(' / ');
   const tfCn = `按 ${rc.tf} K 线${rc.finerTf ? `，最早信号一行按 ${rc.finerTf}` : ''}`;
   const L = [`### 止跌后反弹到哪算开始（低点 ${n(rc.low.price)} @ ${day(rc.low.timestamp)}，跌出新低就重算）`, ''];
   L.push('| 反弹到 | 说明什么 | 现状 |', '|---|---|---|');
   for (const l of rc.lines) {
     const cn = REBOUND_LINE_CN[l.key];
-    const what = typeof cn === 'function' ? cn(rc, n, leg) : cn;
+    const what = typeof cn === 'function' ? cn(rc, n, leg, contCn) : cn;
     const gap = rc.lastClose > 0 ? ((l.price - rc.lastClose) / rc.lastClose) * 100 : null;
     const st = l.crossed ? `已越过（${day(l.crossedAt, l.key === 'finer' ? rc.finerTf : rc.tf)}）` : `未到${gap != null && gap > 0 ? `（距现价 +${gap.toFixed(1)}%）` : ''}`;
     L.push(`| ${n(l.price)} | ${what} | ${st} |`);
@@ -4218,39 +4684,37 @@ function renderReboundConfirmation(nr, pricePrecision, { verbose = false } = {})
   L.push('');
   const gate = renderReboundGateLines(rc, nr, n, tfCn);
   if (gate.length) L.push(...gate, '');
-  if (!verbose) {
-    L.push('每条线的来历见 `--verbose`。', '');
-    return L.join('\n');
-  }
-  L.push('**每条线的来历**：');
+  const D = ['**每条线的来历**：'];
   for (const l of rc.lines) {
-    if (l.key === 'finer') L.push(`- ${n(l.price)}：${rc.finerTf} 上，末段下跌之内、低点之前的最后一个高点。越过它说明最后一小段的跌势停了，是最早、也最不可靠的信号。`);
-    if (l.key === 'finalLeg') L.push(`- ${n(l.price)}：${rc.tf} 上低点之前的最后一个高点（${day(l.timestamp)}），即末段下跌的起点。末段若还在延伸，其内部反弹不能越过起点；越过即说明这一小段走完。`);
-    if (l.key === 'degree') L.push(`- ${n(l.price)} = ${n(rc.low.price)} + ${n(l.bounce.depth)}，后者是下跌途中最大的一次反弹（${n(l.bounce.from)} → ${n(l.bounce.to)}）。书§3.3 的镜像：反弹超过下跌内部任何一次反弹，可假设这段下跌已经结束，反弹属于高一级。`);
-    if (l.key === 'origin') L.push(`- ${n(l.price)}：整段回调的起点，越过即回调${leg ? `（${leg}）` : ''}结束、更大一级的走势在延续。`);
+    if (l.key === 'finer') D.push(`- ${n(l.price)}：${rc.finerTf} 上，末段下跌之内、低点之前的最后一个高点。越过它说明最后一小段的跌势停了，是最早、也最不可靠的信号。`);
+    if (l.key === 'finalLeg') D.push(`- ${n(l.price)}：${rc.tf} 上低点之前的最后一个高点（${day(l.timestamp)}），即末段下跌的起点。末段若还在延伸，其内部反弹不能越过起点；越过即说明这一小段走完。`);
+    if (l.key === 'degree') D.push(`- ${n(l.price)} = ${n(rc.low.price)} + ${n(l.bounce.depth)}，后者是下跌途中最大的一次反弹（${n(l.bounce.from)} → ${n(l.bounce.to)}）。书§3.3 的镜像：反弹超过下跌内部任何一次反弹，可假设这段下跌已经结束，反弹属于高一级。`);
+    if (l.key === 'origin') D.push(`- ${n(l.price)}：整段回调的起点，越过即回调${leg ? `（${leg}）` : ''}结束、更大一级的走势在延续${contCn ? `（同时证伪 ${contCn} 情景）` : ''}。`);
   }
-  L.push(`- 参考：0.236 回撤位 ${n(rc.fib236)}（= ${n(rc.low.price)} + 0.236 × ${n(priceDiff(rc.high.price, rc.low.price))}），只是比例位、没有结构含义，不进表。`);
+  D.push(`- 参考：0.236 回撤位 ${n(rc.fib236)}（= ${n(rc.low.price)} + 0.236 × ${n(priceDiff(rc.high.price, rc.low.price))}），只是比例位、没有结构含义，不进表。`);
   const g = rc.gate;
   if (g) {
-    L.push('', '**五浪门槛的来历**：');
-    L.push(`- 取低点之后最深的一次回调：① = ${n(rc.low.price)} → ${n(g.h1.price)}（${n(g.amp1)}），② = ${n(g.h1.price)} → ${n(g.l2.price)}（回撤 ① 的 ${Math.round(g.retrace2 * 100)}%）。取最深而不取第一次，是因为第一次回调常只是 ① 内部的小波动。`);
-    L.push(`- 书面规则只要求浪② 不跌破浪① 起点 ${n(rc.low.price)}；这里用 ② 低点 ${n(g.l2.price)} 作门槛更严——跌破它不违规，但说明 ② 还在加深、五浪的读法变弱。`);
-    L.push(`- 冲破 ① 高点并不能区分推动浪与锯齿形：锯齿形的 C 浪同样会越过 A 浪终点。真正区分要等后续：浪③ 不是最短的一浪，浪④ 不跌进浪① 区域（不跌回 ${n(g.h1.price)} 下方）。`);
-    if (g.targets.length) L.push(`- 浪③ 目标 = ${n(g.l2.price)} + 1 / 1.618 × ${n(g.amp1)} = ${g.targets.map((t) => n(t.price)).join(' / ')}（推断）。`);
+    D.push('', '**五浪门槛的来历**：');
+    D.push(`- 取低点之后最深的一次回调：① = ${n(rc.low.price)} → ${n(g.h1.price)}（${n(g.amp1)}），② = ${n(g.h1.price)} → ${n(g.l2.price)}（回撤 ① 的 ${Math.round(g.retrace2 * 100)}%）。取最深而不取第一次，是因为第一次回调常只是 ① 内部的小波动。`);
+    D.push(`- 书面规则只要求浪② 不跌破浪① 起点 ${n(rc.low.price)}；这里用 ② 低点 ${n(g.l2.price)} 作门槛更严——跌破它不违规，但说明 ② 还在加深、五浪的读法变弱。`);
+    D.push(`- 冲破 ① 高点并不能区分推动浪与锯齿形：锯齿形的 C 浪同样会越过 A 浪终点。真正区分要等后续：浪③ 不是最短的一浪，浪④ 不跌进浪① 区域（不跌回 ${n(g.h1.price)} 下方）。`);
+    if (g.targets.length) D.push(`- 浪③ 目标 = ${n(g.l2.price)} + 1 / 1.618 × ${n(g.amp1)} = ${g.targets.map((t) => n(t.price)).join(' / ')}（推断）。`);
   }
-  L.push('');
+  if (verbose) L.push(...D, '');
+  else L.push(wrapDetails(g ? '展开每条线与五浪门槛的来历' : '展开每条线的来历', D.join('\n')), '');
   return L.join('\n');
 }
 
-// 轴②「进行腿细化」默认 md：一节大白话——这段回调走完了吗、三种可能、看哪几条线、时间窗。
-// 身份对照表 / §3.3 级别 / 读法一二三 / 两条 70% 线 / 分级失效线全文只在 --verbose（renderPullbackLegDetail）。
+// 轴②「进行腿细化」默认 md：先给一节大白话——这段回调走完了吗、三种可能、看哪几条线、时间窗。
+// 身份对照表 / §3.3 级别 / 读法一二三 / 两条 70% 线 / 分级失效线在下方二级 <details> 折叠展示（verbose 直接展开）。
 function renderPullbackPlain(nr, pricePrecision) {
   if (!nr) return '';
   const n = (v) => formatPrice(v, pricePrecision);
   const pct = (v) => `${Math.round(v * 100)}%`;
   const lv = nr.level || {};
   const roles = nr.axis2Roles || [];
-  const legNames = [...new Set(roles.map((r) => r.legCn))].join(' / ');
+  const pbRoles = roles.filter((r) => !isContinuationRole(r));
+  const legNames = [...new Set(pbRoles.map((r) => r.legCn))].join(' / ');
   const hi = lv.extreme;
   const lo = nr.structureLow;
   const down = hi && lo ? hi.price > lo.price : true;
@@ -4260,7 +4724,8 @@ function renderPullbackPlain(nr, pricePrecision) {
   const done = hd ? nr.completedReading : null;
   const ext = hd ? nr.extensionReading : null;
   if (!hd) {
-    L.push(`守住 **${n(nr.structureLine)}**：这段${pb}的结构没坏；${down ? '跌破' : '升破'}则${pb}还在继续。`, '');
+    const originCn = hi ? `（${down ? '站上' : '跌破'} **${n(hi.price)}** 才算${pb}走完）` : '';
+    L.push(`守住目前${pb}${down ? '低点' : '高点'} **${n(nr.structureLine)}**：短线暂未创${down ? '新低' : '新高'}，仍有${down ? '止跌再攻' : '遇阻回落'}的可能${originCn}；${down ? '跌破' : '升破'}则${pb}还在继续。`, '');
   } else if (hd.invalid) {
     L.push(`反弹已收回这段回调的 2 倍以上，按“回调未完”的读法已不成立，以轴② 为准。`, '');
   } else {
@@ -4274,7 +4739,10 @@ function renderPullbackPlain(nr, pricePrecision) {
         : `现在反弹最高到 **${n(hd.bounce.price)}**，收回了这段回调的 ${pct(hd.xPct)}。可能有这几种：`);
       // pullback-internal-roles：整段有五浪类读法时，"已走完"须提示可能只是第一段（单锯齿的 (a)），"横着走"并列单锯齿
       const fiveRisk = !!(done && done.fiveWaveRisk);
-      if (done) ways.push(`**已走完**：${n(hd.aEnd.price)} 就是${legNames ? ` ${legNames} ` : '这段回调'}的低点，现在的反弹是${next ? ` ${next} ` : '下一腿'}的开头。${fiveRisk ? `但若 ${n(hd.extreme.price)}→${n(hd.aEnd.price)} 本身是五浪，它只是第一段，回调还没走完。` : ''}`);
+      const fiveVerTxt = done && done.fiveWaveVerified && done.fiveWaveTf
+        ? `（${done.fiveWaveTf} 已验证 ${n(hd.extreme.price)}→${n(hd.aEnd.price)} 内部为五浪，单段五浪不能作为完整的${legNames || '回调'}，至多是单锯齿的 (a) 浪，回调大概率尚未走完。）`
+        : (fiveRisk ? `但若 ${n(hd.extreme.price)}→${n(hd.aEnd.price)} 本身是五浪，它只是第一段，回调还没走完。` : '');
+      if (done) ways.push(`**已走完**：${n(hd.aEnd.price)} 就是${legNames ? ` ${legNames} ` : '这段回调'}的低点，现在的反弹是${next ? ` ${next} ` : '下一腿'}的开头。${fiveVerTxt}`);
       const sideForms = `${hd.fiveWaveA && hd.subtype !== 'expanded' ? '单锯齿 / ' : ''}平台形 / 联合形`;
       ways.push(hd.state === 'reached'
         ? `**横着走**：现在只是中间的反弹，之后多半还要回落一段（${sideForms}，过了 70% 线后已成为可能）。`
@@ -4305,9 +4773,8 @@ function renderPullbackPlain(nr, pricePrecision) {
     const state = t.ratio < loM ? '还没到' : t.ratio > hiM ? '已超出' : '正在窗口内';
     return `${r.legCn} 常见在 ${formatPullbackDate(t.typical.from, nr.tf)} ~ ${formatPullbackDate(t.typical.to, nr.tf)} 走完（${state}）`;
   });
-  const noWin = roles.filter((r) => !(r.time && r.time.typical)).map((r) => r.legCn);
+  const noWin = pbRoles.filter((r) => !(r.time && r.time.typical)).map((r) => r.legCn);
   if (times.length) L.push(`时间：${times.join('；')}${noWin.length ? `；${[...new Set(noWin)].join(' / ')} 没有常见时间窗` : ''}。`, '');
-  L.push('身份对照、各种读法的推算过程见 `--verbose`。', '');
   return L.join('\n');
 }
 
@@ -4490,6 +4957,32 @@ function bounceHypotheses(structPoints, bounceChar, swingExtremePrice = null, { 
   return res;
 }
 
+// 统一提取主选反弹/回调走完后的顺大势续行浪目标（如 Y/Z/C 浪）；线性出现 <=0 时整组切换为对数等比。
+function resolveAftermathTargets(h) {
+  if (!h || h.lean === 'three') return null;
+  const k = h.lean === 'b' ? 'b' : 'xx';
+  const branch = h[k];
+  const arr = branch && branch.down;
+  if (!Array.isArray(arr) || !arr.length) return null;
+  const xxWhole = h.parentKey === 'combination' || (h.xx && h.xx.ref === 'whole');
+  const refFrom = (k === 'b' || xxWhole) ? h.startPrice : h.prevPrice;
+  const refTo = h.term;
+  const pos = arr.filter((t) => t.price > 0);
+  let targets;
+  let log = false;
+  if (pos.length === arr.length) {
+    targets = arr.map((t) => ({ ratio: t.ratio, price: t.price, log: false }));
+  } else if (h.anchor > 0 && refFrom > 0 && refTo > 0) {
+    targets = arr.map((t) => ({ ratio: t.ratio, price: h.anchor * ((refTo / refFrom) ** t.ratio), log: true }));
+    log = true;
+  } else {
+    targets = pos.map((t) => ({ ratio: t.ratio, price: t.price, log: false }));
+  }
+  if (!targets.length) return null;
+  const waveLabel = branch.aftermath || `${k === 'b' ? 'C' : (xxWhole ? 'Y' : 'Z')} 浪${h.structDown ? '下跌' : '上涨'}`;
+  return { key: k, waveLabel, anchor: h.anchor, targets, log };
+}
+
 // 整段回撤的取点（书§3.18.3）：起点 → 回撤终点，衰竭5浪时注明取 0–3。
 function retraceLeg(h, n) {
   const to = h.retraceTo != null ? h.retraceTo : h.term;
@@ -4568,6 +5061,31 @@ function renderBounceHypotheses(h, nearTerm, pricePrecision) {
 // 再往下钻一层：当前段(X)内部最像什么形态、当前处于哪条腿（主选/次选，含分水岭）。
 
 /**
+ * 将 deriveParentDegree 的主选身份回写至 tree.assessment.bounceHyp，供主建树与近期小级别回填重算复用。
+ */
+function applyParentDegreeToAssessment(tree) {
+  const parent = deriveParentDegree(tree);
+  if (parent && parent.primary && tree.assessment && tree.assessment.bounceHyp) {
+    const h = tree.assessment.bounceHyp;
+    h.lean = parent.primary.key === 'combination' ? 'xx' : parent.primary.key === 'impulse' ? 'three' : 'b';
+    h.parentKey = parent.primary.key;
+    if (parent.primary.key === 'combination') {
+      const dir = h.structDown ? 1 : -1;
+      const leg = retraceLeg(h, (v) => v);
+      h.xx = {
+        ...h.xx,
+        targets: [0.2, 0.382, 0.618].map((ratio) => ({ ratio, price: leg.to + dir * ratio * leg.amp })),
+        down: [0.618, 1, 1.618].map((ratio) => ({ ratio, price: h.anchor - dir * ratio * h.whole })),
+        downRef: h.whole,
+        downRefCn: 'W 浪＝整段',
+        aftermath: 'Y 浪' + (h.structDown ? '下跌' : '上涨'),
+      };
+    }
+  }
+  return parent;
+}
+
+/**
  * 父级大结构派生（否定法）：返回幸存/淘汰候选，幸存者按回撤吻合度排名。
  * patternId 可换成备选形态，只替换大跌形态这一项硬闸门（反弹实测、回撤、验证状态仍取主选上下文）。
  */
@@ -4617,7 +5135,7 @@ function deriveParentDegree(tree, { patternId } = {}) {
     },
     {
       key: 'impulse', parentCn: '新的推动浪（转势）', dropLabel: '（前置熊市调整）', curLabel: '1/3 浪',
-      hardOk: bounceMotive, elimReason: !bounceMotive ? '反弹内部须为 5 浪，而实测 3 波' : null,
+      hardOk: bounceMotive, elimReason: !bounceMotive ? (ips.swingChar === 'corrective' ? '反弹内部须为 5 浪，而实测 3 波' : '反弹内部须为 5 浪，当前结构待明') : null,
       // 新推动的 1 浪对前一段调整的回撤比没有书面下限，带宽不设门槛；结构证据（五浪）才是判据。
       band: [0, 99], targets: bh ? tgt(bh.three.targets) : [], targetsFull: bh ? tgtR(bh.three.targets) : [],
       refLeg: wholeLeg ? { ...wholeLeg, cn: '整段(作阻力参考)' } : null,
@@ -4689,7 +5207,7 @@ function renderParentRole(tree, pricePrecision, background, topLevel, { verbose 
   const L = [];
   L.push('## 在更大结构里的角色（父级候选，按吻合排序）');
   L.push('');
-  L.push(`> 把「已走完的大跌 + 现在的反弹」放进更大的父级浪型——「否定法」派生：硬规则淘汰、软信号排名。反弹已回撤大跌的 **${(pd.retrace * 100).toFixed(0)}%**（浅→偏 X 连接、深→偏 B、超越前高→偏转势）。目标价与失效点见轴③。`);
+  L.push(`> 把「已走完的大跌 + 现在的反弹」放进更大的父级浪型——「否定法」派生：硬规则淘汰、软信号排名。反弹最高已回撤大跌的 **${(pd.retrace * 100).toFixed(0)}%**（浅→偏 X 连接、深→偏 B、超越前高→偏转势）。目标价与失效点见轴③。`);
   L.push('');
   L.push('| 排名 | 父级大浪型 | 大跌= | 现在= | 依据 |');
   L.push('|---|---|---|---|---|');
@@ -4705,7 +5223,7 @@ function renderParentRole(tree, pricePrecision, background, topLevel, { verbose 
     L.push('');
     for (const c of pd.all) L.push(`- ${c.parentCn}，顶层：${require('./top-level-readings').parentEvidence(topLevel, c.key)}`);
   }
-  if (verbose) L.push('', backgroundSummary(background, pricePrecision));
+  if (verbose && background && background.status === 'ok') L.push('', backgroundSummary(background, pricePrecision));
   L.push('');
   return L.join('\n');
 }
@@ -4729,13 +5247,13 @@ function renderCurrentInternalNote(tree, tfLabel, pricePrecision, meta = null) {
   L.push('');
   const pbTo = tree.inProgressStruct && tree.inProgressStruct.pullback && tree.inProgressStruct.pullback.to;
   // 与轴②表同口径：未定回撤腿的终点写回撤极值，最后一个枢轴（若不同）另标
-  const legEnd = cur && cur.name === '未定回撤' ? currentLegEndCn(tree.currentWaveStructures, meta, n) : null;
+  const legEnd = cur && cur.name === '未定回撤' ? currentLegEndCn(tree.currentWaveStructures, meta, n, tree.inProgressStruct) : null;
   const toCn = legEnd ? legEnd.labelWithPrice + (legEnd.lastCn ? `，${legEnd.lastCn}` : '')
     : cur && cur.name === '未定回撤' && pbTo ? lastPivotCn(pbTo, meta, n(cur.to)) : n(cur && cur.to);
   const posTxt = (cur && cur.from != null) ? `（${n(cur.from)} → ${toCn}，${cur.status}）` : '（进行中）';
   L.push(`若把 **${P.curLabel}** 再细分一层（${tfLabel || '本周期'}），当前处于其 **${dispName(ci.currentLegName)} 腿**${posTxt}。`);
   L.push(`局部候选：${ci.refPatCn}；标签与 JSON 使用同一结构证据。`);
-  L.push(`分水岭：${ci.confirmWord} **${n(ci.confirm)}** 提示可能转折，仍需结构确认；${ci.invalWord} **${n(ci.invalidation)}** 则整套作废（与失效点同源，详见现状研判/轴③）。`);
+  L.push(`分水岭：${ci.confirmWord} **${n(ci.confirm)}** 提示可能转折，仍需结构确认；${ci.invalWord} **${n(ci.invalidation)}** 则整套作废（与失效点同源，详见简报/轴③）。`);
   L.push('');
   return L.join('\n');
 }
@@ -4800,12 +5318,19 @@ function candidateViolations(candidate) {
   return [...rules, ...grammar].sort((a, b) => (b.overshoot || 0) - (a.overshoot || 0));
 }
 
+// 辅助条款不符（验证手册之外的正文条款/引擎闸门，demote-non-manual-rules）：不计违规，单独列出。
+function candidateAuxiliary(candidate) {
+  const s = candidate && candidate.score;
+  if (!s || !s.auxNotes || !s.auxNotes.length) return [];
+  return s.auxNotes.map((f) => ({ kind: 'auxiliary', desc: f.desc, basisRef: f.basisRef || f.basis || null, overshoot: f.overshoot || 0 }));
+}
+
 // 被可判定性闸门暂缓的规则（gate-extending-final-leg-rules §2.3）：进行中末腿上"延伸能翻转判决"
 // 的规则不计违规，但透明列出为"待判"，供报告展示。
 function candidateDeferred(candidate) {
   const s = candidate && candidate.score;
   if (!s || !s.deferred || !s.deferred.length) return [];
-  return s.deferred.map((f) => ({ kind: 'deferred', desc: f.desc, overshoot: f.overshoot || 0 }));
+  return s.deferred.map((f) => ({ kind: 'deferred', desc: f.desc, overshoot: f.overshoot || 0, ...(f.plain ? { plain: true } : {}) }));
 }
 
 // 违规原因一句话（供两份报告共用）：赘述规则本身 + 越界的定性程度。
@@ -4813,10 +5338,16 @@ function candidateDeferred(candidate) {
 // 差 2.1 个百分点，归一化后才 0.005）。改为叙述规则 + 差一丝/差一点/差较多，并附归一化越界值。
 function fmtViolReason(v) {
   if (!v) return '';
+  if (v.kind === 'deferred' && v.plain) return `⏳ ${v.desc}`;
   if (v.kind === 'deferred') {
     const o = v.overshoot || 0;
     const mag = o < 0.02 ? '差一丝' : (o < 0.1 ? '差一点' : (o < 0.3 ? '差较多' : '差很远'));
     return `⏳ ${v.desc}：待末腿走完再判（当前${mag}，延伸可能翻转判定）`;
+  }
+  if (v.kind === 'auxiliary') {
+    const o = v.overshoot || 0;
+    const mag = !o ? '' : `，${o < 0.02 ? '差一丝' : (o < 0.1 ? '差一点' : (o < 0.3 ? '差较多' : '差很远'))}`;
+    return `辅助：${v.desc}${mag}（不计违规）`;
   }
   if (v.kind === 'grammar' || !v.overshoot) return v.desc;
   const o = v.overshoot;
@@ -4838,8 +5369,9 @@ function candidateLegs(candidate) {
     const child=candidate.children && candidate.children[i];
     let status = child && child.primary ? book.COMPLETION_CN[book.completion(child.primary)] : '潜在完成（待确认）';
     if (pts[i + 1].provisional) status = '⏳ 进行中';
-    else if (candidate.finalWaveInProgress && i === lastIdx) status = '⏳ 延伸中';
-    legs.push({ name: labels[i] || String(i + 1), from: pts[i].price, to: pts[i + 1].price, status });
+    else if (candidate.finalWaveInProgress && i === lastIdx) status = candidate.finalLegFirstSub ? '⏳ 进行中' : '⏳ 延伸中';
+    const sub = candidate.finalLegFirstSub && i === lastIdx ? { subNote: `${candidate.finalLegFirstSub.subLabel} 至 ${pts[i + 1].price}` } : {};
+    legs.push({ name: labels[i] || String(i + 1), from: pts[i].price, to: pts[i + 1].price, status, ...sub });
   }
   return legs;
 }
@@ -4862,14 +5394,12 @@ function legProportionViolated(pts) {
 function gateFrameworkBCandidate(c) {
   if (!legProportionViolated(c.points)) return c;
   // 违规：克隆一份带惩罚的分数，不动原始候选对象（框架B树仍可能被其它逻辑读取原始分）
+  // 书中无此条，属引擎自加闸门 → 辅助条款：不计 tier1、不改验证状态，排序排在指引之后。
+  const auxNotes = [...(c.score.auxNotes || []), { id: 'leg-proportion-gate', layer: 'ratio', kind: 'auxiliary', source: 'auxiliary', basisRef: null,
+    desc: `同级兄弟浪振幅比超过${LEG_PROPORTION_MAX_RATIO}倍（防大跌+反弹畸长塞入；引擎闸门，书中无此条）`, overshoot: 0 }];
   return {
     ...c,
-    score: {
-      ...c.score,
-      tier1: c.score.tier1 + 1,
-      failed: [...(c.score.failed || []), { id: 'leg-proportion-gate', layer: 'ratio', desc: `同级兄弟浪振幅比超过${LEG_PROPORTION_MAX_RATIO}倍（防大跌+反弹畸长塞入）`, overshoot: 0 }],
-      penalized: true, verificationStatus:'invalid',
-    },
+    score: { ...c.score, auxNotes, auxiliary: auxNotes.length },
   };
 }
 
@@ -4944,64 +5474,140 @@ function applyInProgressRuleGate(candidate, candles) {
 // 顶层数法（同宏观骨架），但把其「最后一个宏观浪」重新解读为「进行中、还没终结在全局极值」——
 // 全局极值只是末浪内部的一个拐点，当前逆势走势是末浪内部的回撤，之后可能延伸出新极值。
 // 返回 { primary, alternates, counterTrend:true }，与朴素框架B 同形，供 buildRankedCounts 消费。
+// 末腿只走完了第一子浪（如三锯齿 z 进行中：87395.67→55130 只是 z-a）。末腿角色要求单锯齿类，
+// 单锯齿的 a 浪必须是推动浪或引导楔形（书§4.1）；已走部分若正是干净的推动/引导楔形，
+// "末腿须为单锯齿、实测为推动浪"就不是违规，而是末腿未走完、暂不可判 → 移入 deferred。
+// 只处理末腿这一条角色违规；其余腿的文法违规与规则违规照常计入。
+function deferFinalLegFirstSub(c) {
+  const pat = c && PATTERNS.find((x) => x.id === c.patternId);
+  const s = c && c.score;
+  if (!pat || !s || !Array.isArray(c.children) || !Array.isArray(c.points) || c.points.length < 2) return null;
+  const last = c.points.length - 2;
+  const role = pat.childRoles && pat.childRoles[last];
+  if (!role || !roleAllows(role, 'zigzag') || roleAllows(role, 'impulse-strict')) return null;
+  const child = c.children[last] && !c.children[last].isLeaf ? c.children[last].primary : null;
+  if (!child || !child.score || child.score.tier1 !== 0 || !roleAllows(ROLE_IMPULSE_LEADING, child.patternId)) return null;
+  const note = (s.grammarNotes || []).find((g) => g.legIndex === last);
+  if (!note) return null;
+  const label = waveLabelsFor(c.patternId)[last] || '末腿';
+  const from = c.points[last].price, to = c.points[last + 1].price;
+  const tier1 = Math.max(0, s.tier1 - 1);
+  const deferred = [...(s.deferred || []), { id: 'final-leg-first-subwave', layer: 'pattern', plain: true, overshoot: 0,
+    desc: `${label} 浪进行中：${from}→${to} 是${shortPatternName(child.manual.label)}，只算 ${label}-a；${label}-b、${label}-c 走完后再判 ${label} 是否单锯齿（书§4.1）` }];
+  const evidence = (c.evidence || []).map((e, i) => (i === last && e.status === 'invalid'
+    ? { ...e, status: 'pending', reason: `${label} 浪未走完：已走部分 ${from}→${to} 作 ${label}-a（${shortPatternName(child.manual.label)}）` } : e));
+  const stillInvalid = evidence.some((e) => e.status === 'invalid');
+  return {
+    score: { ...s, tier1, tier2: Math.max(0, s.tier2 - GRAMMAR_OVERSHOOT), grammarViolations: Math.max(0, (s.grammarViolations || 0) - 1),
+      grammarNotes: (s.grammarNotes || []).filter((g) => g !== note), deferred, penalized: tier1 > 0,
+      verificationStatus: tier1 > 0 || stillInvalid ? 'invalid' : (s.verificationStatus === 'invalid' ? 'pending' : s.verificationStatus) },
+    evidence,
+    info: { label, subLabel: `${label}-a`, from, to },
+  };
+}
 function buildCounterTrendFrameworkB(tree, finePivots, candles) {
   const p = tree && tree.primary;
   if (!p || !Array.isArray(p.points) || p.points.length < 2) return null;
-  const term = p.points[p.points.length - 1]; // 框架A 末点 = 全局极值（如 57718 L）
   const now = Array.isArray(finePivots) && finePivots.length ? finePivots[finePivots.length - 1] : null;
   if (!now || !now.provisional) return null;
-  if (now.index <= term.index) return null;     // now 未越过全局极值 → 无后续走势
-  const down = p.direction === 'down';           // 净向下 → 末浪延伸=新低；净向上 → 新高
+
   // 守卫改为价格判据（gate-extending-final-leg-rules §2.1）：now 已是顺势新极值（下跌创新低/
-  // 上涨创新高）→ 朴素框架B 已能处理，不走这里。不能用 now.type——now 处于反弹后回撤中时其枢轴
-  // 类型可能与全局极值同型（下跌中 now 是回撤低点、type=L，与全局低点同型），基于 type 的判据会失灵。
-  if (down ? now.price <= term.price : now.price >= term.price) return null;
+  // 上涨创新高）→ 朴素框架B 已能处理，不走这里。每个候选按各自终点 cTerm 独立判定。
+  const canExtendCounter = (c) => {
+    if (!c || !Array.isArray(c.points) || c.points.length < 2) return false;
+    const cTerm = c.points[c.points.length - 1];
+    if (!cTerm || now.index <= cTerm.index) return false;
+    const cDown = c.direction === 'down';
+    return !(cDown ? now.price <= cTerm.price : now.price >= cTerm.price);
+  };
 
-  const sgn = down ? -1 : 1;
+  const allA = [p, ...(tree.alternates || [])].filter(Boolean);
+  if (!allA.some(canExtendCounter)) return null;
 
-  // 末浪若仍在延伸，全局极值之后的逆势走势就是末浪内部的回撤：它同样受起点约束——末浪是驱动腿或
-  // 锯齿类时不得越过末浪起点；可为平台/三角时须 b'<2a'（a' 取起点→全局极值）。越过即否定此读法。
-  const after = finePivots.filter((q) => q.index > term.index);
-  const counterExtreme = after.reduce((m, q) => (down ? Math.max(m, q.price) : Math.min(m, q.price)), now.price);
+  // 末浪若仍在延伸，极值之后的逆势走势就是末浪内部的回撤：受各自末浪起点与极值 cTerm 约束。
   const excluded = [];
+  const excludedKeys = new Set();
   const extensionBroken = (c) => {
     const pat = PATTERNS.find((x) => x.id === c.patternId);
-    if (!pat || c.points.length < 2) return false;
+    if (!pat || !Array.isArray(c.points) || c.points.length < 2) return false;
+    const cTerm = c.points[c.points.length - 1];
+    const cDown = c.direction === 'down';
+    const afterC = finePivots.filter((q) => q.index > cTerm.index);
+    const counterExtremeC = afterC.reduce((m, q) => (cDown ? Math.max(m, q.price) : Math.min(m, q.price)), now.price);
     const start = c.points[c.points.length - 2];
-    const end = c.points[c.points.length - 1];
-    // 模板角色宽松（如楔形各浪为泛化"调整浪"、含平台/三角）时，再看本数法对末腿的实际细分：
-    // 末腿已拆成单锯齿/驱动等不允许越过起点的形态 → 按严格口径（否则楔形会在推动/锯齿读法都被
-    // 排除后仍以"末浪延伸"残留，与"已排除"说明自相矛盾）。
+    const end = cTerm;
     const lastChild = Array.isArray(c.children) ? c.children[c.children.length - 1] : null;
     const childId = lastChild && !lastChild.isLeaf && lastChild.primary ? lastChild.primary.patternId : null;
     const strict = legOriginStrict(pat, c.points.length - 2) || (!!childId && !ORIGIN_EXCURSION_PATTERNS.includes(childId));
-    if (!originBreached(start, end, counterExtreme, Math.abs(end.price - start.price), strict)) return false;
-    excluded.push({ patternId: c.patternId, label: c.manual.label, finalLegFrom: start.price, finalLegTo: end.price, counterExtreme,
-      reason: `极值后逆势走到 ${counterExtreme}，已越过末浪起点 ${start.price}${strict ? '' : '且 b′≥2a′'}，末浪不可能仍在延伸` });
+    if (!originBreached(start, end, counterExtremeC, Math.abs(end.price - start.price), strict)) return false;
+    const exKey = `${c.patternId}:${start.price}:${end.price}`;
+    if (!excludedKeys.has(exKey)) {
+      excludedKeys.add(exKey);
+      excluded.push({
+        patternId: c.patternId,
+        label: c.manual.label,
+        finalLegFrom: start.price,
+        finalLegTo: end.price,
+        counterExtreme: counterExtremeC,
+        reason: `极值后逆势走到 ${counterExtremeC}，已越过末浪起点 ${start.price}${strict ? '' : '且 b′≥2a′'}，末浪不可能仍在延伸`,
+      });
+    }
     return true;
   };
 
   const reframe = (c) => {
-    // 末浪延伸的投影极值：从全局极值按本候选末腿幅度的 0.382/0.618/1.0 倍继续（推断、非确定）
+    // 末浪延伸的投影极值：从候选自身末点 cTerm 按末腿幅度的 0.382/0.618/1.0 倍继续（推断、非确定）；线性落 <=0 时自动改按对数等比
+    const cTerm = c.points[c.points.length - 1];
+    const cDown = c.direction === 'down';
+    const cSgn = cDown ? -1 : 1;
     const finalStart = c.points[c.points.length - 2];
-    const lastLegAmp = Math.abs(term.price - finalStart.price);
-    const projection = [0.382, 0.618, 1.0].map((m) => ({ mult: m, price: term.price + sgn * lastLegAmp * m }));
+    const lastLegAmp = Math.abs(cTerm.price - finalStart.price);
+    const mults = [0.382, 0.618, 1.0];
+    const linProj = mults.map((m) => ({ mult: m, price: cTerm.price + cSgn * lastLegAmp * m }));
+    let projection = linProj;
+    if (linProj.some((pt) => pt.price <= 0) && cTerm.price > 0 && finalStart.price > 0) {
+      const ratio = cSgn > 0
+        ? Math.max(finalStart.price, cTerm.price) / Math.min(finalStart.price, cTerm.price)
+        : Math.min(finalStart.price, cTerm.price) / Math.max(finalStart.price, cTerm.price);
+      projection = mults.map((m) => ({ mult: m, price: cTerm.price * (ratio ** m), log: true }));
+    }
     // 未完成度：当前逆势回撤越深 → "末浪还在延伸"越不可能（越可能已见底/见顶）→ 惩罚越大。
-    const retraceRatio = lastLegAmp > 0 ? Math.min(1, Math.abs(now.price - term.price) / lastLegAmp) : 1;
+    const retraceRatio = lastLegAmp > 0 ? Math.min(1, Math.abs(now.price - cTerm.price) / lastLegAmp) : 1;
+    // 末腿只走完第一子浪时，末腿角色违规先移入 deferred（deferFinalLegFirstSub）。
+    const sub = deferFinalLegFirstSub(c);
+    const base = sub ? { ...c, score: sub.score, evidence: sub.evidence } : c;
     // 先按可判定性闸门把"延伸能翻转判决"的规则从违规移入 deferred，再叠未完成度惩罚。
-    const gated = applyInProgressRuleGate({...c,finalWaveInProgress:true}, candles);
+    const gated = applyInProgressRuleGate({ ...base, finalWaveInProgress: true }, candles);
     return {
-      ...c,
+      ...base,
+      ...(sub ? { finalLegFirstSub: sub.info } : {}),
       finalWaveInProgress: true,
       finalLegFrom: finalStart,
       projection,
-      retraceFrom: term,
+      retraceFrom: cTerm,
       retraceNow: now,
       score: { ...gated, incompleteness: retraceRatio },
     };
   };
-  const kept = [p, ...(tree.alternates || []).slice(0, 3)] // 只带前几族，避免把整张A表复制一遍
-    .filter((c) => !extensionBroken(c)).map(reframe);
+
+  // 保留前 4 条与全部零违规非破位候选再按各自终点重计 incompleteness 后排序：
+  // 不可按 patternId 先行去重，否则同形态中 framework-B 完成度更高（incompleteness 更小）的变体会被截断。
+  const head = [];
+  for (const c of allA) {
+    if (!canExtendCounter(c)) continue;
+    if (extensionBroken(c)) continue;
+    if (head.length < 4 || (c.score && c.score.tier1 === 0)) {
+      head.push(c);
+    }
+  }
+  const headSet = new Set(head);
+  const firstSub = allA
+    .filter((c) => !headSet.has(c) && canExtendCounter(c) && /^zigzag-(double|triple)$/.test(c.patternId) && deferFinalLegFirstSub(c));
+  const head2 = head.map(reframe);
+  const extra = firstSub.filter((c) => !extensionBroken(c)).map(reframe)
+    .filter((c) => c.score.tier1 === 0)
+    .sort((x, y) => compareCandidates(x.score, y.score)).slice(0, 3);
+  const kept = [...head2, ...extra].sort((x, y) => compareCandidates(x.score, y.score));
   return {
     counterTrend: true,
     primary: kept[0] || null,
@@ -5072,47 +5678,79 @@ function buildRankedCounts(tree) {
   const sorted = [...fromA, ...fromB].sort((x, y) => compareCandidates(x.c.score, y.c.score));
   // 去重：同一 (框架 + patternId) 只留分最高的（sorted 已按分排序，故取首次出现即最优代表）。
   // 框架A的zigzag 与 框架B的zigzag 视为不同读法（完成 vs 在建），故键含 framing。
-  const seen = new Set();
+  // 同形态另一分法：代表分法若把某个区间极值藏在浪内部（端点不是所在区间的极值，如把最低点
+  // 57800.19 压进 xx 浪），再补一条"各端点均为区间极值"的最优合规分法，标"另一分法"。
+  // 只差内部小分点的近似分法仍合并；另一分法每形态最多一条，不占 RANKED_MAX 名额。
+  const fine = tree.finePivots || null;
+  const natural = (c) => !fine || legEndpointsSpanExtreme(c.points, fine);
+  const seen = new Map();
   const deduped = [];
+  let mainCount = 0;
   for (const item of sorted) {
     const key = `${item.framing}:${item.c.patternId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    deduped.push(item);
-    if (deduped.length >= RANKED_MAX) break;
+    const rep = seen.get(key);
+    if (!rep) {
+      if (mainCount >= RANKED_MAX) continue;
+      seen.set(key, { natural: natural(item.c), variant: false });
+      deduped.push(item);
+      mainCount += 1;
+      continue;
+    }
+    if (rep.natural || rep.variant || item.c.score.tier1 > 0 || !natural(item.c)) continue;
+    rep.variant = true;
+    deduped.push({ ...item, variant: true });
   }
-  // patternId 供简报推父级身份，不可枚举以免改动 rankedCounts JSON。
-  return deduped.map(({ c, framing }, i) => Object.defineProperty({
-    rank: i === 0 ? 'primary' : `alt${i}`,
-    framing,
-    label: c.manual.label,
-    direction: c.direction,
-    legs: candidateLegs(c),
-    completionStatus:book.completion(c),verificationScope:c.verificationScope || null,
-    verificationStatus:c.score.verificationStatus || 'pending',
-    pendingRules:c.score.pendingRules || [],sourceLimitations:c.sourceLimitations || [], evidence:c.evidence || [],
-    violations: candidateViolations(c), // 违规原因明细（规则+文法），md/json 同源
-    deferred: candidateDeferred(c), // 可判定性闸门暂缓的规则（"待判"），md/json 同源
-    // 逆势框架B 的"末浪进行中"标记与投影，供渲染层展示"57718只是拐点、投影新低"
-    finalWaveInProgress: !!c.finalWaveInProgress,
-    projection: c.projection || null,
-    invalidation: c.retraceFrom ? c.retraceFrom.price : null,
-    // mark-extending-leg-character-fork：末端成形链上最浅两可腿的对侧读法（若有），md/json 同源
-    altCharacter: c.altCharacter || null,
-    // 排名与展示共享实际分数；deferred 不再二次扣减。
-    score: (() => {
-      return {
-        verificationStatus:c.score.verificationStatus || 'pending',
-        pendingRoles:c.score.pendingRoles || 0,
-        pendingRatio:c.score.pendingRatio || 0,
-        tier1: c.score.tier1,
-        tier2: c.score.tier2,
-        incompleteness: c.score.incompleteness || 0,
-        complexity: c.score.complexity,
-        penalized: c.score.tier1 > 0,
-      };
-    })(),
-  }, 'patternId', { value: c.patternId }));
+  // patternId 等渲染辅字段不可枚举，以免改动 rankedCounts JSON schema。
+  return deduped.map(({ c, framing, variant }, i) => {
+    const pts = Array.isArray(c.points) ? c.points : [];
+    const endPt = pts.length ? pts[pts.length - 1] : null;
+    const calcInnerExtreme = pts.length
+      ? (c.direction === 'down' ? Math.min(...pts.map((pt) => pt.price)) : Math.max(...pts.map((pt) => pt.price)))
+      : null;
+    const isTrunc = !!(c.truncated || book.isTruncated(c));
+    const resolvedInnerExtreme = c.innerExtreme != null ? c.innerExtreme : calcInnerExtreme;
+    const isNonExtremeEnd = !!(c.orthodoxNonExtreme || isTrunc || (endPt && resolvedInnerExtreme != null && (c.direction === 'down' ? resolvedInnerExtreme < endPt.price - 1e-9 : resolvedInnerExtreme > endPt.price + 1e-9)));
+    return Object.defineProperties({
+      rank: i === 0 ? 'primary' : `alt${i}`,
+      framing,
+      label: c.manual.label + (variant ? '·另一分法（端点均为区间极值）' : ''),
+      ...(variant ? { variant: true } : {}),
+      direction: c.direction,
+      legs: candidateLegs(c),
+      completionStatus:book.completion(c),verificationScope:c.verificationScope || null,
+      verificationStatus:c.score.verificationStatus || 'pending',
+      pendingRules:c.score.pendingRules || [],sourceLimitations:c.sourceLimitations || [], evidence:c.evidence || [],
+      violations: candidateViolations(c), // 违规原因明细（规则+文法），md/json 同源
+      auxiliary: candidateAuxiliary(c), // 辅助条款不符（手册外，不计违规），md/json 同源
+      deferred: candidateDeferred(c), // 可判定性闸门暂缓的规则（"待判"），md/json 同源
+      // 逆势框架B 的"末浪进行中"标记与投影，供渲染层展示"57718只是拐点、投影新低"
+      finalWaveInProgress: !!c.finalWaveInProgress,
+      projection: c.projection || null,
+      invalidation: c.retraceFrom ? c.retraceFrom.price : null,
+      // mark-extending-leg-character-fork：末端成形链上最浅两可腿的对侧读法（若有），md/json 同源
+      altCharacter: c.altCharacter || null,
+      // 排名与展示共享实际分数；deferred 不再二次扣减。
+      score: (() => {
+        return {
+          verificationStatus:c.score.verificationStatus || 'pending',
+          pendingRoles:c.score.pendingRoles || 0,
+          pendingRatio:c.score.pendingRatio || 0,
+          tier1: c.score.tier1,
+          tier2: c.score.tier2,
+          incompleteness: c.score.incompleteness || 0,
+          complexity: c.score.complexity,
+          auxiliary: c.score.auxiliary || 0,
+          waivedRoles: c.score.waivedRoles || 0,
+          penalized: c.score.tier1 > 0,
+        };
+      })(),
+    }, {
+      patternId: { value: c.patternId },
+      truncated: { value: isTrunc },
+      orthodoxNonExtreme: { value: isNonExtremeEnd },
+      innerExtreme: { value: resolvedInnerExtreme },
+    });
+  });
 }
 
 function spikeEndpointDependencies(tree, spikes) {
@@ -5137,7 +5775,9 @@ function renderRankedCounts(tree, pricePrecision, spikes = [], meta = null, { ve
   if (!ranked || !ranked.length) return '';
   const n = (v) => formatPrice(v, pricePrecision == null ? tree.pricePrecision : pricePrecision);
   const dirCn = (d) => (d === 'up' ? '上涨' : '下跌');
-  const scoreTag = (s) => (s.tier1 > 0 ? `❌ 违规×${s.tier1}` : s.verificationStatus === 'invalid' ? '❌ 子浪违规' : s.verificationStatus === 'pending' ? '⏳ 子浪待验证' : '✅ 结构已验证');
+  const waivedTf = (tree.verification && tree.verification.finestTimeframe) || '最细周期';
+  const scoreTag = (s, scopeTf) => (s.tier1 > 0 ? `❌ 违规×${s.tier1}` : s.verificationStatus === 'invalid' ? '❌ 子浪违规' : s.verificationStatus === 'pending' ? '⏳ 子浪待验证'
+    : s.waivedRoles ? `✅ 结构已验证（验证至 ${scopeTf || waivedTf}，以下子浪按§3.23酌情忽略）` : '✅ 结构已验证');
   const fmtViol = fmtViolReason; // 共用：赘述规则 + 定性越界程度（不再显示易误解的归一化%）
   const L = [];
   L.push('# 轴① 大跌走完了什么形态（数法排名，按吻合排序）');
@@ -5156,6 +5796,9 @@ function renderRankedCounts(tree, pricePrecision, spikes = [], meta = null, { ve
     const ext = item.legs.length ? item.legs[item.legs.length - 1].to : null;
     const dn = item.direction === 'down';
     if (item.framing === 'A') {
+      if (ext != null && item.orthodoxNonExtreme && item.innerExtreme != null && Math.abs(item.innerExtreme - ext) > 1e-9) {
+        return `⏳ 暂定结构（${item.truncated ? '末浪衰竭，' : ''}正统终点 **${n(ext)}**，未越过极值 **${n(item.innerExtreme)}**）；若${dn ? '跌破' : '升破'} **${n(ext)}** 须重评，${dn ? '跌破' : '升破'} **${n(item.innerExtreme)}** 则末浪可能延伸、见框架B 读法`;
+      }
       return ext != null
         ? `⏳ 暂定结构：末点位于全局极值 **${n(ext)}**；若${dn ? '跌破' : '升破'} **${n(ext)}** 则末浪可能延伸、见框架B 读法`
         : '⏳ 暂定结构（框架A：区间止于全局极值）';
@@ -5192,6 +5835,7 @@ function renderRankedCounts(tree, pricePrecision, spikes = [], meta = null, { ve
     const inProgress = l.status === '⏳ 进行中' || l.status === '⏳ 延伸中';
     const forkSuffix = (inProgress && c.altCharacter)
       ? `两可:${shortLabel(c.altCharacter.shownLabel)}/${shortLabel(c.altCharacter.label)}` : '';
+    if (l.subNote) return `${l.name}:${n(l.from)}→⏳(进行中；${l.subNote.replace(/[\d.]+$/, (v) => n(Number(v)))})${forkSuffix}`;
     return `${l.name}:${n(l.from)}→${n(l.to)}${inProgress ? (l.status === '⏳ 延伸中' ? '⏳(延伸中)' : '⏳(进行中)') : ''}${forkSuffix}`;
   }).join(' ');
 
@@ -5212,7 +5856,7 @@ function renderRankedCounts(tree, pricePrecision, spikes = [], meta = null, { ve
     altForkLines(primary.altCharacter).forEach((l) => L.push(l));
     L.push('');
   }
-  let tag = scoreTag(primary.score);
+  let tag = scoreTag(primary.score, primary.verificationScope && primary.verificationScope.finestTimeframe);
   if (primary.score.tier1) tag += `（越界 ${primary.score.tier2.toFixed(3)}）`;
   if (primary.score.incompleteness > 0) tag += `｜未完成度 ${(primary.score.incompleteness * 100).toFixed(0)}%`;
   L.push(tag);
@@ -5228,6 +5872,11 @@ function renderRankedCounts(tree, pricePrecision, spikes = [], meta = null, { ve
     primary.violations.forEach((v) => L.push(`- ${fmtViol(v)}`));
     L.push('');
   }
+  if (primary.auxiliary && primary.auxiliary.length) {
+    L.push('**ℹ 辅助条款不符（验证手册之外，不计违规）：**');
+    primary.auxiliary.forEach((v) => L.push(`- ${fmtViol(v)}`));
+    L.push('');
+  }
   // 可判定性闸门暂缓项（gate-extending-final-leg-rules §2.3）：透明列出、不计违规
   if (primary.deferred && primary.deferred.length) {
     L.push('**⏳ 待判（延伸中末腿，暂不计违规）：**');
@@ -5236,7 +5885,11 @@ function renderRankedCounts(tree, pricePrecision, spikes = [], meta = null, { ve
   }
   if (verbose && primary.evidence && primary.evidence.length) {
     L.push('**子浪验证证据：**');
-    primary.evidence.forEach(e => L.push('- '+e.legLabel+' ['+e.role+']：'+e.status+'；'+(e.attempts || []).map(a => a.timeframe+' '+a.status+'（'+a.pivotCount+'枢轴）').join(' → ')+'；'+(e.reason || '')));
+    primary.evidence.forEach((e) => {
+      const attemptsTxt = (e.attempts || []).map((a) => `${a.timeframe} ${a.status}（${a.pivotCount}枢轴）`).join(' → ');
+      const parts = [e.status, attemptsTxt, e.reason].filter(Boolean);
+      L.push(`- ${e.legLabel} [${e.role}]：${parts.join('；')}`);
+    });
     L.push('');
   }
   L.push('**① 各宏观腿（末腿若标"⏳(进行中)"或"⏳(延伸中)"即当前所在）：**');
@@ -5252,10 +5905,22 @@ function renderRankedCounts(tree, pricePrecision, spikes = [], meta = null, { ve
     if (legsCn) L.push(`内部各腿（括号记号为摆动段 ${n(ips.invalidation)}→${n(ips.swingExtreme.price)} 的内部子浪）：${legsCn}`);
     if (ips.pullback) {
       const pb = ips.pullback;
+      const cws1 = tree.currentWaveStructures;
+      const pbEnd = cws1 && cws1.ext === ips.swingExtreme.price && isNoiseProvisionalTail(cws1, ips)
+        ? cws1.pullbackExtreme
+        : pb.to;
       // 回撤位只在轴③价位梯子列一次（slim-wave-tree-report）
-      L.push(`→ 回撤中（未确认）：${n(pb.from.price)} → ${lastPivotCn(pb.to, meta, n(pb.to.price))}（末腿${pb.currentLegDir === 'up' ? '上' : '下'}）｜回撤位见轴③`);
+      L.push(`→ 回撤中（未确认）：${n(pb.from.price)} → ${lastPivotCn(pbEnd, meta, n(pbEnd.price))}（末腿${pb.currentLegDir === 'up' ? '上' : '下'}）｜回撤位见轴③`);
     } else {
-      L.push('→ 仍在创新高/新低，尚未回撤，末腿进行中（未确认）。');
+      const close = meta && meta.lastClose != null ? Number(meta.lastClose) : null;
+      const extP = ips.swingExtreme.price;
+      const amp = Math.abs(extP - ips.invalidation);
+      const retreatFrac = close != null && amp > 0 ? (ips.structUp ? (extP - close) / amp : (close - extP) / amp) : 0;
+      if (retreatFrac >= 0.382) {
+        L.push(`→ 已从极值 **${n(extP)}** ${ips.structUp ? '回落' : '反抽'}至现价 **${n(close)}**（回吐 ${(retreatFrac * 100).toFixed(0)}%，尚未形成完整回撤枢轴，末腿未确认）。`);
+      } else {
+        L.push(`→ 仍在创${ips.structUp ? '新高' : '新低'}，尚未回撤，末腿进行中（未确认）。`);
+      }
     }
     L.push('');
   }
@@ -5271,21 +5936,29 @@ function renderRankedCounts(tree, pricePrecision, spikes = [], meta = null, { ve
       const fr = c.framing === 'B' ? (c.finalWaveInProgress ? 'B·⏳(末浪进行中)' : 'B·⏳(在建)') : 'A';
       const key = `${fr}|${c.direction}|${c.legs.map((l) => `${l.from}>${l.to}>${l.status || ''}`).join(',')}`;
       let g = groups.find((x) => x.key === key);
-      if (!g) { g = { key, fr, first: c, ranks: [], labels: [], whys: [] }; groups.push(g); }
+      if (!g) { g = { key, fr, first: c, ranks: [], labels: [], whyItems: [] }; groups.push(g); }
       g.ranks.push(i + 1);
       g.labels.push(c.label);
       // Q4a：备选只列最重的一条违规原因（violations 已按越界降序，取首条）；规则全过则显示待判项（若有）
       const why = (c.violations && c.violations.length) ? fmtViol(c.violations[0])
-        : ((c.deferred && c.deferred.length) ? fmtViol(c.deferred[0]) : '—');
-      if (why !== '—' && !g.whys.includes(why)) g.whys.push(why);
+        : ((c.deferred && c.deferred.length) ? fmtViol(c.deferred[0])
+          : ((c.auxiliary && c.auxiliary.length) ? fmtViol(c.auxiliary[0]) : '—'));
+      g.whyItems.push({ owner: briefPatternName(c.label), why });
     });
     groups.forEach((g) => {
       const c = g.first;
-      let sc = scoreTag(c.score);
+      let sc = scoreTag(c.score, c.verificationScope && c.verificationScope.finestTimeframe);
       if (c.score.incompleteness > 0) sc += `(未完${(c.score.incompleteness * 100).toFixed(0)}%)`;
       const r = g.ranks;
       const rankCn = r.length === 1 ? `备选${r[0]}` : (r[r.length - 1] - r[0] === r.length - 1 ? `备选${r[0]}–${r[r.length - 1]}` : `备选${r.join('/')}`);
-      L.push(`| ${rankCn} | ${g.fr} | ${g.labels.join(' / ')} | ${dirCn(c.direction)} | ${legsStrWithFork(c)} | ${sc} | ${g.whys.length ? g.whys.join('；') : '—'} |`);
+      const nonEmpty = g.whyItems.filter((w) => w.why !== '—');
+      const allSameWhy = nonEmpty.length === g.whyItems.length && new Set(nonEmpty.map((w) => w.why)).size === 1;
+      const whys = [];
+      for (const item of nonEmpty) {
+        const txt = (g.ranks.length > 1 && !allSameWhy) ? `${item.owner}：${item.why}` : item.why;
+        if (!whys.includes(txt)) whys.push(txt);
+      }
+      L.push(`| ${rankCn} | ${g.fr} | ${g.labels.join(' / ')} | ${dirCn(c.direction)} | ${legsStrWithFork(c)} | ${sc} | ${whys.length ? whys.join('；') : '—'} |`);
     });
     L.push('');
     // 逆势"末浪未完"读法被极值后的走势否定时，说明为什么表里没有它
@@ -5299,22 +5972,48 @@ function renderRankedCounts(tree, pricePrecision, spikes = [], meta = null, { ve
     // 若有"末浪进行中"的框架B 备选，补一行投影说明（否则表里只有"延伸中"三字、没数）
     const cb = alts.find((c) => c.finalWaveInProgress);
     if (cb) {
-      const proj = (cb.projection || []).map((t) => n(t.price)).join(' / ');
-      L.push(`> B·⏳(末浪进行中)：${cb.label} 的末浪可能未走完——**${n(cb.invalidation)}** 只是拐点，若${cb.direction === 'down' ? '跌破' : '升破'}则延伸新${cb.direction === 'down' ? '低' : '高'}，投影 **${proj}**（推断）。`);
+      const cbLegFrom = cb.legs && cb.legs.length ? cb.legs[cb.legs.length - 1].from : null;
+      const cbBase = briefPatternName(cb.label);
+      const extraNames = [...new Set(
+        alts
+          .filter((c) => c !== cb && c.finalWaveInProgress && c.invalidation === cb.invalidation && c.direction === cb.direction
+            && ((c.legs && c.legs.length ? c.legs[c.legs.length - 1].from : null) === cbLegFrom))
+          .map((c) => briefPatternName(c.label))
+          .filter((nm) => nm && nm !== cbBase),
+      )];
+      const cbLabelWithPeers = `${cb.label}${extraNames.length ? `（及${extraNames.join(' / ')}）` : ''}`;
+      const posProj = (cb.projection || []).filter((t) => t.price > 0);
+      const proj = posProj.map((t) => n(t.price)).join(' / ');
+      const logNote = posProj.some((t) => t.log) ? '，对数' : '';
+      const projCn = proj ? `，投影 **${proj}**（推断${logNote}）` : '';
+      L.push(`> B·⏳(末浪进行中)：${cbLabelWithPeers} 的末浪可能未走完——**${n(cb.invalidation)}** 只是拐点，若${cb.direction === 'down' ? '跌破' : '升破'}则延伸新${cb.direction === 'down' ? '低' : '高'}${projCn}。`);
       if (verbose) L.push(`> （这是"顶层数法"这一轴的看跌可能；轴③的 XX/B 反弹身份是"反弹在更大结构里是什么"这一轴的同一看跌可能，两者互为印证、非重复。）`);
       L.push('');
     }
     // inline-extending-leg-fork-in-table：两可提示已内联进表格"腿"列，这里只补一行对侧读法的
     // 完整点位序列（塞不进表格单元格），逐条列出带 altCharacter 的备选（可能不止一条）。
     // 只在 --verbose 下输出（备选末段的另一种细分点位，层级太深；数据在 _tree.json 的 altCharacter）
-    if (verbose) alts.forEach((c, i) => {
-      if (!c.altCharacter) return;
-      const a = c.altCharacter;
+    if (verbose) {
       const waveWord = (ch) => (ch === 'corrective' ? '三波' : '五波');
-      const legStr = `${n(a.legFrom.price)}→${n(a.legTo.price)}`;
-      L.push(`> 备选${i + 1} 对侧点位：${altPointsLine(a)}`);
-      L.push(`> ↳ 大白话：备选${i + 1}的最后一段 ${legStr} 也能换个数法——现在算作${waveWord(a.shownCharacter)}（${shortLabel(a.shownLabel)}），上面这串点位是改算作${waveWord(a.character)}（${shortLabel(a.label)}）时的拐点。两种数法都不违规，谁对要等后续走势才能定。`);
-    });
+      const altGroups = [];
+      alts.forEach((c, i) => {
+        if (!c.altCharacter) return;
+        const a = c.altCharacter;
+        const legStr = `${n(a.legFrom.price)}→${n(a.legTo.price)}`;
+        const ptsLine = altPointsLine(a);
+        const key = `${legStr}|${a.shownCharacter}|${a.shownLabel}|${a.character}|${a.label}|${ptsLine}`;
+        let g = altGroups.find((x) => x.key === key);
+        if (!g) { g = { key, ranks: [], a, legStr, ptsLine }; altGroups.push(g); }
+        g.ranks.push(i + 1);
+      });
+      altGroups.forEach((g) => {
+        const r = g.ranks;
+        const rankCn = r.length === 1 ? `备选${r[0]}` : (r[r.length - 1] - r[0] === r.length - 1 ? `备选${r[0]}–${r[r.length - 1]}` : `备选${r.join('/')}`);
+        const a = g.a;
+        L.push(`> ${rankCn} 对侧点位：${g.ptsLine}`);
+        L.push(`> ↳ 大白话：${rankCn}的最后一段 ${g.legStr} 也能换个数法——现在算作${waveWord(a.shownCharacter)}（${shortLabel(a.shownLabel)}），上面这串点位是改算作${waveWord(a.character)}（${shortLabel(a.label)}）时的拐点。两种数法都不违规，谁对要等后续走势才能定。`);
+      });
+    }
     if (verbose && alts.some((c) => c.altCharacter)) L.push('');
   }
   return L.join('\n');
@@ -5333,7 +6032,7 @@ function renderCurrentWaveStructures(tree, pricePrecision, meta = null) {
   L.push('# 轴② 当前反弹是什么结构（当前进行浪：可能的具体结构，按吻合排序）');
   L.push('');
   const pb = tree.inProgressStruct && tree.inProgressStruct.pullback;
-  const legEnd = currentLegEndCn(cws, meta, n);
+  const legEnd = currentLegEndCn(cws, meta, n, tree.inProgressStruct);
   // 旧 JSON 无 pullbackExtreme：退回最后一个枢轴口径
   const endPrice = legEnd ? legEnd.price : cws.now;
   const endCn = legEnd ? legEnd.label : (pb && pb.to.price === cws.now ? lastPivotCn(pb.to, meta) : '最近枢轴');
@@ -5345,22 +6044,32 @@ function renderCurrentWaveStructures(tree, pricePrecision, meta = null) {
   L.push(`> 当前进行浪段 **${segCn}**${cws.extending ? '' : lastCn}${closeCn}；上冲/回落段内部性格：**${cws.leg1Char === 'driving' ? '五浪(偏推动' : cws.leg1Char === 'corrective' ? '三波(偏调整' : '(待明'}${swingPat ? `，${swingPat}` : ''})**。`);
   L.push('> 下表为条件情景：子计数 + 假设浪位 + 下一浪投影 + 失效点；待验证情景不等同于当前结构结论。');
   L.push('');
-  L.push('| 排名 | 结构 | 倾向 | 子计数（腿） | 当前浪位 | 下一浪投影 | 失效点 | 评分 |');
-  L.push('|---|---|---|---|---|---|---|---|');
   // 违规情景不占表格行，表下一行"已排除"（slim-wave-tree-report）；排名号保持原序
+  const alive = [];
   const excluded = [];
   cws.structures.forEach((s, i) => {
     if (s.tier1 !== 0) { excluded.push(s); return; }
-    const legs = s.legs.map((l) => `${l.name}:${l.from == null ? '?' : n(l.from)}→${l.to == null ? '?' : n(l.to)}${l.status === '⏳进行中' ? '⏳(进行中)' : l.status === '⏳延伸中' ? '⏳(延伸中)' : (l.status === '未走' ? '…(未走)' : '')}`).join(' ');
-    const ahead = (s.projection || []).map((p) => n(p.price)).join(' / ');
-    const hit = (s.projectionReached || []).map((p) => n(p.price)).join(' / ');
-    // 常用倍数全部已到 → 延长浪，不给常规目标；部分已到则在前方目标后注明
-    const projTxt = !ahead && hit ? `常用倍数均已到（${hit}），⑤为延长浪，不给常规目标`
-      : ahead + (hit ? `（已到 ${hit}）` : '');
-    const score = s.tier1 === 0 ? '⏳ 可判价格条件通过，子浪待验证' : `❌ 违规×${s.tier1}`;
-    L.push(`| ${i + 1} | ${s.label} | ${s.tendency} | ${legs} | ${s.currentWave} | ${projTxt} | ${n(s.invalidation.price)}（${s.invalidation.reason}） | ${score} |`);
+    alive.push({ s, rank: i + 1 });
   });
-  L.push('');
+  if (alive.length) {
+    L.push('| 排名 | 结构 | 倾向 | 子计数（腿） | 当前浪位 | 下一浪投影 | 失效点 | 评分 |');
+    L.push('|---|---|---|---|---|---|---|---|');
+    alive.forEach(({ s, rank }) => {
+      const legs = s.legs.map((l) => `${l.name}:${l.from == null ? '?' : n(l.from)}→${l.to == null ? '?' : n(l.to)}${l.status === '⏳进行中' ? '⏳(进行中)' : l.status === '⏳延伸中' ? '⏳(延伸中)' : (l.status === '未走' ? '…(未走)' : '')}`).join(' ');
+      const ahead = (s.projection || []).map((p) => n(p.price)).join(' / ');
+      const logTag = ahead && (s.projection || []).some((p) => p.log) ? '（对数）' : '';
+      const hit = (s.projectionReached || []).map((p) => n(p.price)).join(' / ');
+      // 常用倍数全部已到 → 延长浪，不给常规目标；部分已到则在前方目标后注明
+      const projTxt = !ahead && hit ? `常用倍数均已到（${hit}），⑤为延长浪，不给常规目标`
+        : `${ahead}${logTag}` + (hit ? `（已到 ${hit}）` : '');
+      const score = s.tier1 === 0 ? '⏳ 可判价格条件通过，子浪待验证' : `❌ 违规×${s.tier1}`;
+      L.push(`| ${rank} | ${s.label} | ${s.tendency} | ${legs} | ${s.currentWave} | ${projTxt} | ${n(s.invalidation.price)}（${s.invalidation.reason}） | ${score} |`);
+    });
+    L.push('');
+  } else {
+    L.push('当前无存活条件情景（候选均已被失效点排除）。');
+    L.push('');
+  }
   if (excluded.length) {
     L.push(`已排除：${excluded.map((s) => `${s.label}（${s.invalidation && s.invalidation.reason ? s.invalidation.reason : `违规×${s.tier1}`}）`).join('；')}。`);
     L.push('');
@@ -5455,29 +6164,65 @@ function collectPriceLevels(tree, meta = null) {
   const cws = tree.currentWaveStructures;
   const raw = [];
   const add = (price, tag) => { if (Number.isFinite(price) && price > 0) raw.push({ price, tags: [tag] }); };
+  const pctLbl = (r) => `${Number((r * 100).toFixed(1))}%`;
   const close = meta && meta.lastClose != null ? Number(meta.lastClose) : null;
   // 轴②存活情景的下一腿投影
   if (cws && Array.isArray(cws.structures)) {
     cws.structures.forEach((st, i) => {
       if (st.tier1 !== 0) return;
       const next = (st.legs || []).find((l) => l.status === '未走');
-      const legCn = next ? (/^[a-z]$/i.test(next.name) ? `${next.name} 腿` : `浪${next.name}`) : '下一腿';
-      (st.projection || []).forEach((pj) => add(pj.price, `情景${i + 1} ${legCn} ${pj.mult}×`));
+      const legCn = next ? (/^[a-z]$/i.test(next.name) ? `${next.name} 腿` : /^[①-⑨]$/.test(next.name) ? `浪${next.name}` : next.name) : '下一腿';
+      (st.projection || []).forEach((pj) => {
+        const logCn = pj.log ? '，对数' : '';
+        let tag;
+        if (st.id === 'connector-bx') tag = `短线中继·${legCn}目标（${pj.mult}× 首段${logCn}）`;
+        else if (st.id === 'reverse-impulse-2') tag = `短线转势·${legCn}目标（${pj.mult}× 首段${logCn}）`;
+        else if (st.id === 'reverse-impulse-5') tag = `短线末浪·浪⑤目标（${pj.label ? pj.label.replace(/^⑤=/, '') : `${pj.mult}×`}${logCn}）`;
+        else if (st.id === 'cont-impulse-3') {
+          tag = st.directContinuation
+            ? `直接${st.tendency === '看多' ? '续涨' : '续跌'}目标（${pj.mult}× 末浪${logCn}）`
+            : `续行推动·浪③目标（${pj.mult}× 浪①${logCn}）`;
+        } else tag = `情景${i + 1} ${legCn} ${pj.mult}×${pj.log ? '（对数）' : ''}`;
+        add(pj.price, tag);
+      });
     });
   }
-  // 反弹身份目标（XX/X、B、推动3）
+  // 反弹身份目标（XX/X、B、推动3）：若有父级派生结果，过滤掉已淘汰角色的参考位，避免主表杂乱
+  const pd = deriveParentDegree(tree);
+  const keepX = !pd || (h && h.lean === 'xx') || pd.survivors.some((c) => c.key === 'combination');
+  const keepB = !pd || (h && h.lean === 'b') || pd.survivors.some((c) => c.key === 'flat' || c.key === 'zigzag');
+  const keepThree = !pd || (h && h.lean === 'three') || pd.survivors.some((c) => c.key === 'impulse');
   if (h) {
     const xxWhole = h.parentKey === 'combination' || h.xx.ref === 'whole';
     const xName = xxWhole ? 'X' : 'XX';
-    h.xx.targets.forEach((t) => add(t.price, `${xName} ${t.ratio}`));
-    h.b.targets.forEach((t) => add(t.price, `B ${t.ratio}`));
-    h.three.targets.forEach((t) => add(t.price, `推动3 参考 ${t.ratio}`));
-    if (xxWhole) add(h.startPrice, `${xName} 上限（x < W 的 100%，越过则双锯齿 x 读法失效）`);
+    const bounceCn = h.structDown ? '反弹' : '回调';
+    if (keepX) h.xx.targets.forEach((t) => add(t.price, `大级别 ${xName} 浪${bounceCn} ${pctLbl(t.ratio)}`));
+    if (keepB) h.b.targets.forEach((t) => add(t.price, `大级别 B 浪${bounceCn} ${pctLbl(t.ratio)}${t.ratio === 0.7 ? '（平台门槛）' : ''}`));
+    if (keepThree) h.three.targets.forEach((t) => add(t.price, `大级别推动3 参考 ${pctLbl(t.ratio)}`));
+    if (xxWhole && keepX) add(h.startPrice, `${xName} 上限（越过则 X 读法失效）`);
+    const af = resolveAftermathTargets(h);
+    if (af) {
+      af.targets.forEach((t) => add(t.price, `大级别 ${af.waveLabel}参考（${t.ratio}×${af.log ? '，对数' : ''}；按现极值试算）`));
+    }
   }
+  const prec = meta && meta.pricePrecision != null ? meta.pricePrecision : tree.pricePrecision;
+  const px = (v) => formatPrice(v, prec);
+  const retraceTag = (isDownBounce, from, to, ratio, confluence) => {
+    const span = Number.isFinite(from) && Number.isFinite(to) ? `${px(from)}→${px(to)}` : (isDownBounce ? '本轮反弹' : '本轮回调');
+    const conf = confluence && confluence.length ? `；共振 ${confluence.map((z) => z.label).join('、')}` : '';
+    return isDownBounce
+      ? `短线回调支撑（回吐 ${span} 的 ${pctLbl(ratio)}${conf}）`
+      : `短线反抽阻力（收复 ${span} 的 ${pctLbl(ratio)}${conf}）`;
+  };
   // 进行中腿回撤位、结构线
   const rl = nr && nr.retraceLevels && nr.retraceLevels.length ? nr.retraceLevels
     : (ips && ips.pullback && ips.pullback.fibTargets) || (ips && ips.retraceTargets) || [];
-  rl.forEach((t) => add(t.price, `回撤 ${t.mult}${t.confluence && t.confluence.length ? `（共振 ${t.confluence.map((z) => z.label).join('、')}）` : ''}`));
+  const rlFrom = nr && nr.level && nr.level.rallyStart ? nr.level.rallyStart.price
+    : (ips && Number.isFinite(ips.invalidation) ? ips.invalidation : null);
+  const rlTo = nr && nr.level && nr.level.extreme ? nr.level.extreme.price
+    : (ips && ips.swingExtreme ? ips.swingExtreme.price : null);
+  const isDownBounceRl = !(ips && ips.structUp === false);
+  rl.forEach((t) => add(t.price, retraceTag(isDownBounceRl, rlFrom, rlTo, t.mult, t.confluence)));
   if (nr && Number.isFinite(nr.structureLine)) add(nr.structureLine, '回撤真低点 / 结构线');
   // 进行中腿的 70% 线与跌破结构线后的目标（slim：轴②/③ 大白话引用的数字须在梯子里）
   const hdl = nr && nr.higherDegree;
@@ -5495,13 +6240,33 @@ function collectPriceLevels(tree, meta = null) {
   }
   const etl = hdl ? extensionPlainTargets(nr.extensionReading) : null;
   if (etl) etl.targets.forEach((t) => add(t.price, `${etl.down ? '跌破' : '升破'} ${formatPrice(etl.trigger, tree.pricePrecision)} 后目标${t.conf || t.forms.size > 1 ? '（多种读法共振）' : ''}`));
-  else if (ips && ips.pullback && ips.pullback.to) add(ips.pullback.to.price, `最近${ips.pullback.to.type === 'H' ? '高' : '低'}点`);
-  // 近端触发线：与进行中腿同一条腿时已被回撤位覆盖，不重复
+  else if (ips && ips.pullback && ips.pullback.to) {
+    if (!ips.pullback.to.provisional) {
+      add(ips.pullback.to.price, `最近${ips.pullback.to.type === 'H' ? '高' : '低'}点`);
+    } else {
+      const pe = tree.currentWaveStructures && tree.currentWaveStructures.pullbackExtreme;
+      if (pe && !pe.provisional && Number.isFinite(pe.price)) {
+        add(pe.price, pe.type === 'H' ? '反抽高点' : '回撤低点');
+      }
+    }
+  }
+  // 近端触发线：仅当回撤位 rl 已实际覆盖同一条腿时才跳过，避免梯子里漏掉短线回踩/反抽支撑阻力
   const nt = a.nearTerm;
   const sameLeg = nt && ips && ips.swingExtreme && Math.abs(nt.to - ips.swingExtreme.price) < 1e-9 && Math.abs(nt.from - ips.invalidation) < 1e-9;
-  if (nt && !sameLeg) nt.levels.forEach((lv) => add(lv.price, `近端 ${lv.ratio}`));
+  if (nt && !(sameLeg && rl.length > 0)) {
+    const isDownBounceNt = a.structDir === 'down';
+    nt.levels.forEach((lv) => add(lv.price, retraceTag(isDownBounceNt, nt.from, nt.to, lv.ratio, null)));
+  }
   if (ips && ips.swingExtreme) add(ips.swingExtreme.price, `${ips.structUp ? '反弹高点' : '回调低点'}（摆动极值）`);
-  if (a.channel && a.channel.targetSane) [a.channel.baseAt, a.channel.railAt].forEach((v) => add(v, '通道边界'));
+  if (a.channel && a.channel.targetSane) {
+    const cVals = [a.channel.baseAt, a.channel.railAt].filter((v) => Number.isFinite(v) && v > 0);
+    if (cVals.length === 2) {
+      add(Math.max(cVals[0], cVals[1]), '通道上轨');
+      add(Math.min(cVals[0], cVals[1]), '通道下轨');
+    } else if (cVals.length === 1) {
+      add(cVals[0], '通道边界');
+    }
+  }
   if (meta) {
     add(meta.rangeHigh, '窗口最高');
     add(meta.rangeLow, '窗口最低');
@@ -5510,7 +6275,10 @@ function collectPriceLevels(tree, meta = null) {
   if (Number.isFinite(close)) {
     let tag = '现价';
     if (h && h.whole > 0 && (h.structDown ? close > h.term : close < h.term)) {
-      tag += `；${h.structDown ? '反弹' : '回调'}已回撤整段 W 的 ${Math.round((Math.abs(close - h.term) / h.whole) * 100)}%`;
+      const pct = Math.round((Math.abs(close - h.term) / h.whole) * 100);
+      tag += h.structDown
+        ? `；反弹已收复整段 W 跌幅的 ${pct}%`
+        : `；回调已回吐整段 W 涨幅的 ${pct}%`;
     }
     raw.push({ price: close, tags: [tag], now: true });
   }
@@ -5534,35 +6302,68 @@ function renderPriceLadder(levels, n) {
 }
 
 // 身份说明（不重列梯度，数字见梯子）+ 走完之后（续行浪目标，只此一处）
-function renderIdentityNotes(h, n) {
+function renderIdentityNotes(h, n, { hasAxis2 = true, pd = null } = {}) {
   if (!h) return [];
   const bounceCn = h.structDown ? '反弹' : '回调';
   const main = (k) => (h.lean === k ? '（主选）' : '');
   const rl = retraceLeg(h, n);
   const xxWhole = h.parentKey === 'combination' || h.xx.ref === 'whole';
+  const xName = xxWhole ? 'X' : 'XX';
   const refLeg = xxWhole ? rl.text + rl.note : `${n(h.prevPrice)}→${n(h.term)}`;
-  const brokenCn = h.xx.refLastSubBroken && h.parentKey !== 'combination' ? `；已越过末腿起点 ${n(h.prevPrice)}，故按整段度量` : '';
+  const brokenCn = h.xx.refLastSubBroken && h.parentKey !== 'combination' ? `；因已越过末腿起点 ${n(h.prevPrice)}，改按整段度量` : '';
+  const threeElim = pd && h.lean !== 'three' && !pd.survivors.some((c) => c.key === 'impulse');
+  const bElim = pd && h.lean !== 'b' && !pd.survivors.some((c) => c.key === 'flat' || c.key === 'zigzag');
   const L = [];
-  L.push(`- **${xxWhole ? 'X' : 'XX'} 连接浪**${main('xx')}：对${xxWhole ? '整段 W' : '上一子浪'}（${refLeg}）的${bounceCn}${brokenCn}，常见 0.2–0.618；形态不限，幅度有界——双锯齿 x < W 的 100%，联合形 x 回撤 W 运行总量 70% 以上、不超过 1.5 倍。`);
-  L.push(`- **B ${bounceCn}**${main('b')}：针对整段（${rl.text + rl.note}），常见 0.5–0.7；${h.b.timing}。`);
-  L.push(`- **推动 3 浪（转势）**${main('three')}：须${bounceCn}内部走成五浪；成立则趋势${h.structDown ? '翻多' : '翻空'}，不设回撤${h.structDown ? '上限' : '下限'}（整段 0.382–0.618 仅作参考）。`);
+  L.push(`- **${xName} 连接浪**${main('xx')}：按${xxWhole ? '整段 W' : '上一子浪'}（${refLeg}）测算${brokenCn}，常见走到 20%–61.8%（对应上表 \`大级别 ${xName} 浪${bounceCn} 20% / 38.2% / 61.8%\`）；不越过前极值 ${n(h.startPrice)} 都仍属中继${bounceCn}。`);
+  if (bElim) {
+    L.push(`- **B ${bounceCn}**（当前已排除）：结构不满足更大一级平台/锯齿的 B 浪条件。`);
+  } else {
+    L.push(`- **B ${bounceCn}**${main('b')}：按整段（${rl.text + rl.note}）测算，常见走到 50%–70%（对应上表 \`大级别 B 浪${bounceCn} 50% / 61.8% / 70%\`）；${h.b.timing}。`);
+  }
+  if (threeElim) {
+    L.push(`- **推动 3 浪（转势，当前已排除）**：须${bounceCn}内部先走出清晰五浪才成立；若后续走成五浪，则趋势${h.structDown ? '翻多' : '翻空'}、不再受上方回撤上限约束。`);
+  } else {
+    L.push(`- **推动 3 浪（转势）**${main('three')}：须${bounceCn}内部走成五浪；成立则趋势${h.structDown ? '翻多' : '翻空'}，不设回撤${h.structDown ? '上限' : '下限'}（上表 38.2%–61.8% 仅作参考）。`);
+  }
+  const fmtDown = (arr, refFrom, refTo, refAmp, refCn) => {
+    const pos = arr.filter((t) => t.price > 0);
+    const ratiosStr = pos.map((t) => t.ratio).join('/');
+    const pricesStr = pos.map((t) => n(t.price)).join(' / ');
+    const hasLog = pos.length < arr.length && refFrom > 0 && refTo > 0 && h.anchor > 0;
+    const logPrices = hasLog
+      ? arr.map((t) => n(h.anchor * ((refTo / refFrom) ** t.ratio))).join(' / ')
+      : '';
+    if (pos.length === arr.length) {
+      return `按算术 ${ratiosStr} 倍（${refCn}，幅 ${n(refAmp)}）看 **${pricesStr}**`;
+    }
+    if (pos.length > 0) {
+      return hasLog
+        ? `按算术 ${ratiosStr} 倍看 **${pricesStr}**（更高倍数线性已落至 0 以下，改按对数等比 0.618/1/1.618 倍参考 **${logPrices}**）`
+        : `按算术 ${ratiosStr} 倍看 **${pricesStr}**`;
+    }
+    return hasLog
+      ? `因前段跌幅较大、线性等幅已落至 0 以下，改按对数等比 0.618/1/1.618 倍参考 **${logPrices}**`
+      : `按算术等幅（幅 ${n(refAmp)}）已落至 0 以下`;
+  };
   const px = (arr) => arr.filter((t) => t.price > 0).map((t) => n(t.price)).join(' / ');
   const shiftCn = h.structDown ? '上移' : '下移';
-  const fromCn = `从${bounceCn}终点起算（暂取 ${n(h.anchor)}，${bounceCn}再延伸则随之${shiftCn}）`;
-  const same = px(h.xx.down) === px(h.b.down);
+  const peakCn = h.structDown ? '见顶' : '见底';
+  const fromCn = `若${bounceCn}在 **${n(h.anchor)}** 附近${peakCn}（继续延伸则目标随之${shiftCn}）`;
+  const same = px(h.xx.down) === px(h.b.down) && h.xx.downRef === h.b.downRef;
+  const xxFrom = xxWhole ? h.startPrice : h.prevPrice;
   const tail = same
-    ? `${h.xx.aftermath.slice(0, 3)}（X 之后）/ ${h.b.aftermath.slice(0, 3)}（B 之后）均按 0.618/1/1.618 倍 ${h.b.downRefCn}（幅 ${n(h.b.downRef)}）看 ${px(h.b.down)}`
-    : `${h.xx.aftermath}按 0.618/1/1.618 倍 ${h.xx.downRefCn}（幅 ${n(h.xx.downRef)}）看 ${px(h.xx.down)}；${h.b.aftermath}按 0.618/1/1.618 倍 ${h.b.downRefCn}（幅 ${n(h.b.downRef)}）看 ${px(h.b.down)}`;
+    ? `后续 ${h.xx.aftermath.slice(0, 3)}（${xName} 之后）/ ${h.b.aftermath.slice(0, 3)}（B 之后）${fmtDown(h.b.down, h.startPrice, h.term, h.b.downRef, h.b.downRefCn)}`
+    : `后续 ${h.xx.aftermath}${fmtDown(h.xx.down, xxFrom, h.term, h.xx.downRef, h.xx.downRefCn)}；${h.b.aftermath}${fmtDown(h.b.down, h.startPrice, h.term, h.b.downRef, h.b.downRefCn)}`;
   L.push('');
-  L.push(`**走完之后**：${fromCn}，${tail}。轴②各情景的下一腿目标见上表。`);
+  L.push(`**${bounceCn}走完之后**：${fromCn}，${tail}。${hasAxis2 ? '轴②各情景的下一腿目标见上表。' : ''}`);
   return L;
 }
 
 /**
  * 轴③「接下来往哪、何时」：价位梯子为全报告唯一的点位权威（slim-wave-tree-report）；
- * 身份说明、走完之后、进行中腿条件段落、时间窗各一次。
+ * 短线支撑/阻力、大方向情景、走完之后、进行中腿条件段落、时间窗各一次。
  */
-function renderAxis3(tree, pricePrecision, meta = null, { verbose = false } = {}) {
+function renderAxis3(tree, pricePrecision, meta = null, { verbose = false, hasAxis2 = true } = {}) {
   const a = tree && tree.assessment;
   if (!a) return '';
   const prec = pricePrecision == null ? tree.pricePrecision : pricePrecision;
@@ -5570,17 +6371,13 @@ function renderAxis3(tree, pricePrecision, meta = null, { verbose = false } = {}
   const L = [];
   L.push('# 轴③ 接下来往哪、何时');
   L.push('');
-  L.push('> 本报告的价位以下表为准（价差 ≤0.03% 合并为一档）；其它节只引用数字，不重列梯度。');
+  L.push('> 关键价位按高低排列（价差 ≤0.03% 合并为一档），以 **▶ 现价** 分上下；其它节只引用数字，不重列梯度。');
   L.push('');
   const ladder = renderPriceLadder(collectPriceLevels(tree, meta), n);
   if (ladder) { L.push(ladder); L.push(''); }
   const ips = tree.inProgressStruct;
   const nr = ips && ips.pullback && ips.pullback.narrative;
-  if (nr && nr.level && nr.level.rallyStart && nr.level.extreme) {
-    L.push(`回撤位按上冲段 ${n(nr.level.rallyStart.price)}→${n(nr.level.extreme.price)} 计。`);
-  } else if (ips && ips.pullback) {
-    L.push(`回撤位按上冲段 ${n(ips.invalidation)}→${n(ips.swingExtreme.price)} 计。`);
-  } else if (ips && ips.retraceTargets) {
+  if (ips && ips.retraceTargets && !ips.pullback) {
     L.push(`回撤位按${ips.structUp ? '上冲' : '下跌'}段 ${n(ips.invalidation)}→${n(ips.swingExtreme.price)} 计（${n(ips.swingExtreme.price)} 为暂定极值、仍在延伸，再创${ips.structUp ? '新高' : '新低'}则随之平移）。`);
   }
   const nt = a.nearTerm;
@@ -5588,27 +6385,48 @@ function renderAxis3(tree, pricePrecision, meta = null, { verbose = false } = {}
   const ntSameSwing = nt && ips && ips.retraceTargets && Math.abs(nt.to - ips.swingExtreme.price) < 1e-9;
   if (nt && nt.levels && nt.levels.length === 3 && !ntSameSwing) {
     const lv = nt.levels;
-    L.push(a.bounceHyp && !a.bounceHyp.structDown
-      ? `近端：压在 **${n(lv[0].price)}** 之下才算继续走弱，否则反抽 **${n(lv[2].price)}**（${n(lv[1].price)} 是分水岭）。`
-      : `近端：站上 **${n(lv[0].price)}** 才算真正好转，否则回落 **${n(lv[2].price)}**（${n(lv[1].price)} 是分水岭）。`);
+    const span = `${n(nt.from)}→${n(nt.to)}`;
+    const closeNow = meta && meta.lastClose != null ? Number(meta.lastClose) : null;
+    if (a.bounceHyp && !a.bounceHyp.structDown) {
+      if (closeNow != null && closeNow > lv[2].price) {
+        L.push(`近端：现价 **${n(closeNow)}** 已升破 **${n(lv[2].price)}**；须重压在 **${n(lv[0].price)}** 之下才算继续走弱，否则上测失效位 **${n(a.invalidation)}**（${n(lv[1].price)} 为 50% 分水岭：收复未过半偏弱、过半转强）。`);
+      } else if (closeNow != null && closeNow <= lv[0].price) {
+        L.push(`短线阻力：若从低点反抽 ${span}，先看 **${n(lv[0].price)}**（收复 38.2%）～**${n(lv[2].price)}**（收复 61.8%），中间 **${n(lv[1].price)}**（收复 50%）是强弱分水岭——压在下方代表反抽未过半、空头占优，站上则跌幅收复过半、短线转强；受阻则回调延续，升破 **${n(a.invalidation)}** 则回调研判作废。`);
+      } else {
+        L.push(`近端：压在 **${n(lv[0].price)}** 之下才算继续走弱，否则反抽 **${n(lv[2].price)}**（${n(lv[1].price)} 为 50% 分水岭：收复未过半偏弱、过半转强）。`);
+      }
+    } else if (closeNow != null && closeNow < lv[2].price) {
+      L.push(`近端：现价 **${n(closeNow)}** 已跌破 **${n(lv[2].price)}**；须重站 **${n(lv[0].price)}** 才算好转，否则下测失效位 **${n(a.invalidation)}**（${n(lv[1].price)} 为 50% 分水岭：回吐未过半偏强、过半转弱）。`);
+    } else if (closeNow != null && closeNow >= lv[0].price) {
+      L.push(`短线支撑：若从高点回踩 ${span}，先看 **${n(lv[0].price)}**（回吐 38.2%）～**${n(lv[2].price)}**（回吐 61.8%），中间 **${n(lv[1].price)}**（回吐 50%）是强弱分水岭——守住代表回吐未过半、多头占优，跌破则涨幅回吐过半、短线转弱；守住区间则反弹延续，跌破 **${n(a.invalidation)}** 则反弹研判作废。`);
+    } else {
+      L.push(`近端：站上 **${n(lv[0].price)}** 才算真正好转，否则回落 **${n(lv[2].price)}**（${n(lv[1].price)} 为 50% 分水岭：回吐未过半偏强、过半转弱）。`);
+    }
   }
   if (a.channel && a.channel.exitHint) L.push(`通道提示：${a.channel.exitHint}。`);
   L.push('');
   if (a.bounceHyp) {
-    L.push(`## ${a.bounceHyp.structDown ? '反弹' : '回调'}身份（数字见上表）`);
+    const pd = deriveParentDegree(tree);
+    L.push(`## ${a.bounceHyp.structDown ? '反弹' : '回调'}方向与情景（数字见上表）`);
     L.push('');
-    L.push(...renderIdentityNotes(a.bounceHyp, n));
+    L.push(...renderIdentityNotes(a.bounceHyp, n, { hasAxis2, pd }));
     L.push('');
   }
-  const cond = !nr ? '' : verbose ? renderPullbackTargets(nr, prec, { compact: true }) : renderPullbackTargetsPlain(nr, prec);
-  if (cond) {
+  const condFull = nr ? renderPullbackTargets(nr, prec, { compact: true }) : '';
+  const condPlain = nr && !verbose ? renderPullbackTargetsPlain(nr, prec) : '';
+  if (verbose ? condFull : (condPlain || condFull)) {
     L.push('## 进行中腿的条件目标');
     L.push('');
-    L.push(cond);
+    if (verbose) {
+      L.push(condFull);
+    } else {
+      if (condPlain) { L.push(condPlain); L.push(''); }
+      if (condFull) L.push(wrapDetails('展开各形态倍数、指引线与失效价', condFull));
+    }
     L.push('');
   }
   if (a.fibTimeWindows && a.fibTimeWindows.length) {
-    L.push(`**可能的转折时间窗**（斐波时间，仅辅助）：${a.fibTimeWindows.map((w) => `**${fmtTime(w.ts * 1000)}**（${w.count}源）`).join('、')}。`);
+    L.push(`**可能的转折时间窗**（多组历史高低点的斐波时间共振，仅辅助参考）：${a.fibTimeWindows.map((w) => `**${fmtTime(w.ts * 1000)}**（${w.count}组共振）`).join('、')}——留意在此前后若触及上方阻力或下方支撑，是否出现阶段拐点。`);
     L.push('');
   }
   return L.join('\n');
@@ -5639,7 +6457,7 @@ function evaluateExplicitCount(macroPoints, finePivots, candles, options = {}) {
     let score = scoreCandidate(ctx, m);
     const ruleResults = m.rules.map((r) => {
       const res = safeTest(r, ctx);
-      return { id:r.id,desc: r.desc, pass: res.pass, status:res.undetermined?'pending':res.pass?'passed':'failed',overshoot: res.overshoot };
+      return { id:r.id,desc: r.desc, source:r.source || 'manual', pass: res.pass, status:res.undetermined?'pending':res.pass?'passed':'failed',overshoot: res.overshoot };
     });
 
     // 文法：与 decompose 共用同一套位置角色判定（enforce-strict-wave-grammar）
@@ -5653,12 +6471,15 @@ function evaluateExplicitCount(macroPoints, finePivots, candles, options = {}) {
     }
     const grammarViolations = ev.violations;
     const legNotes = ev.notes.map((n) => n.desc);
+    const auxNotes = [...(score.auxFailed || []), ...(ev.auxNotes || [])];
 
     const total = {
       tier1: score.tier1 + grammarViolations,
       tier2: score.tier2 + grammarViolations * GRAMMAR_OVERSHOOT,
       severe:score.severe,
       tier3: score.tier3,
+      guideHits: score.guideHits,
+      auxiliary: auxNotes.length,
       tier4: 0,
       complexity: patternComplexity(pat.id),
     };
@@ -5666,9 +6487,11 @@ function evaluateExplicitCount(macroPoints, finePivots, candles, options = {}) {
     total.pendingRoles = ev.pendingRoles;
     total.provenRoles=ev.provenRoles;
     total.requiredRoles=ev.requiredRoles;
-    total.pendingRatio=1-total.provenRoles/total.requiredRoles;
+    total.unavailableRoles=ev.unavailableRoles||0;
+    total.waivedRoles=ev.waivedRoles||0;
+    total.pendingRatio=pendingRatioOf(ev);
     total.verificationStatus = scopedVerification(score,ev,m,false);
-    results.push({ patternId: pat.id, label: m.label, ruleResults, grammarViolations, legNotes, evidence:ev.evidence, verificationStatus:total.verificationStatus, total, guidelineHits: score.hits.length, guidelineTotal: score.guidelineTotal });
+    results.push({ patternId: pat.id, label: m.label, ruleResults, grammarViolations, legNotes, auxNotes: auxNotes.map((n) => ({ id: n.id, desc: n.desc, basisRef: n.basisRef || n.basis || null })), evidence:ev.evidence, verificationStatus:total.verificationStatus, total, guidelineHits: score.hits.length, guidelineTotal: score.guidelineTotal });
   }
 
   results.sort((a, b) => compareCandidates(a.total, b.total));
@@ -5731,9 +6554,11 @@ function renderExplicitVerdict(evalResult, pricePrecision) {
     L.push(`${idx + 1}. **${r.label}** —— ${clean ? (r.verificationStatus === 'verified' ? '✅ 结构已验证' : '⏳ 价格规则通过，子浪待验证') : `❌ 有 ${r.total.tier1} 处不符`}`);
     (r.evidence || []).forEach(e => L.push('- '+e.legLabel+' '+e.role+'：'+e.status+'；'+(e.attempts || []).map(a => a.timeframe+' '+a.status).join(' → ')+'；'+(e.reason || '')));
     r.ruleResults.forEach((rr) => {
-      L.push(`   - ${rr.pass ? '✔' : '✗'} ${rr.desc}${rr.pass ? '' : `（越界约 ${(rr.overshoot * 100).toFixed(0)}%）`}`);
+      const aux = rr.source === 'auxiliary';
+      L.push(`   - ${rr.pass ? '✔' : (aux ? 'ℹ' : '✗')} ${rr.desc}${rr.pass ? '' : `（越界约 ${(rr.overshoot * 100).toFixed(0)}%${aux ? '；辅助条款，不计违规' : ''}）`}`);
     });
     if (r.grammarViolations > 0) r.legNotes.forEach((n) => L.push(`   - ✗ ${n}`));
+    (r.auxNotes || []).filter((n) => !r.ruleResults.some((rr) => rr.id === n.id)).forEach((n) => L.push(`   - ℹ 辅助：${n.desc}（不计违规）`));
   });
   if (evalResult.bounceHyp) {
     L.push('');
@@ -5867,7 +6692,7 @@ function serializeNode(node, depth, waveLabel, recursionDepth = 0) {
     timeframe:p.timeframe || node.timeframe || null, verificationStatus:p.score.verificationStatus || 'pending', evidence:p.evidence || [],
     points: p.points.map((pt) => ({ price: pt.price, type: pt.type, index: pt.index, timestamp: pt.timestamp, provisional: pt.provisional || undefined })),
     fitScore: {
-      tier1: p.score.tier1, tier2: p.score.tier2, tier3: p.score.tier3, tier4: p.score.tier4,
+      tier1: p.score.tier1, tier2: p.score.tier2, tier3: p.score.tier3, tier4: p.score.tier4, auxiliary: p.score.auxiliary || 0, auxNotes: candidateAuxiliary(p),
       pendingRoles:p.score.pendingRoles || 0, pendingRatio:p.score.pendingRatio || 0,
       grammarViolations: p.score.grammarViolations, penalized: p.score.penalized, pendingRules:p.score.pendingRules || [],
       violations: p.score.failed, guidelineHits: p.score.hits.length, guidelineTotal: p.score.guidelineTotal,
@@ -5883,7 +6708,7 @@ function serializeNode(node, depth, waveLabel, recursionDepth = 0) {
     alternates: dedupeAlternatesForSerialize(node.alternates).map((a) => ({
       patternId: a.patternId, label: a.manual.label, direction: a.direction,
       timeframe:a.timeframe || null, verificationStatus:a.score.verificationStatus || 'pending',
-      fitScore: { tier1: a.score.tier1, tier2: a.score.tier2, tier3: a.score.tier3, tier4: a.score.tier4 },
+      fitScore: { tier1: a.score.tier1, tier2: a.score.tier2, tier3: a.score.tier3, tier4: a.score.tier4, auxiliary: a.score.auxiliary || 0 },
     })),
   };
 }
@@ -6002,7 +6827,8 @@ function renderBriefTitle(meta) {
 }
 
 // withTitle=false 时只输出简报正文，供主报告把元信息插在标题与正文之间。
-function renderBrief(meta, tree, { withTitle = true } = {}) {
+// withDisclaimer=false 时省略结尾免责声明（供双层简报合并后只在底部输出一条）。
+function renderBrief(meta, tree, { withTitle = true, withDisclaimer = true } = {}) {
   const px = (v) => formatPrice(v, meta && meta.pricePrecision != null ? meta.pricePrecision : (tree && tree.pricePrecision));
   const L = [];
   if (withTitle) {
@@ -6040,12 +6866,46 @@ function renderBrief(meta, tree, { withTitle = true } = {}) {
     const top = pd && pd.primary;
     return top && !(top.key === 'impulse' && isDrivingPattern(c.patternId)) ? top : null;
   };
+  const h = a.bounceHyp;
+  const ips = tree.inProgressStruct;
+  const closeNow = meta && meta.lastClose != null ? Number(meta.lastClose) : null;
   const pm = parentOf(primary);
+  const wholeAmp = h && h.whole > 0 ? h.whole : Math.abs(first.from - last.to);
+  const swingRecRatio = (ips && ips.swingExtreme && wholeAmp > 0)
+    ? Math.abs(ips.swingExtreme.price - ips.invalidation) / wholeAmp
+    : null;
+  const swingRecPct = swingRecRatio != null ? Math.round(swingRecRatio * 100) : null;
+  const beyondExtreme = Boolean(
+    ips && ips.swingExtreme && closeNow != null
+    && (ips.structUp ? closeNow > ips.swingExtreme.price : closeNow < ips.swingExtreme.price),
+  );
+  const shallowFiveWave = Boolean(
+    primary.framing === 'A'
+    && !countInvalid(primary)
+    && pm && pm.key === 'impulse'
+    && ips && ips.swingExtreme
+    && ips.swingChar === 'driving'
+    && swingRecRatio != null && swingRecRatio < 0.25
+    && !beyondExtreme,
+  );
+  const recVerb = down ? '收复' : '回吐';
+  const confirmVerb = down ? '突破' : '跌破';
+  const mainMoveCn = down ? '主升' : '主跌';
   const role = pm ? `为主选${pm.key === 'impulse' ? '新推动浪之前的熊市调整' : ` ${pm.dropLabel} 浪`}，` : '';
   let state;
   if (countInvalid(primary)) state = `没有一种数法通过全部硬规则（按书§3.6须推翻假设、重新划分），违规最轻的读法是${fullLabel}`;
-  else if (primary.framing === 'A') state = `${role}已经完成，结构为${fullLabel}（${primary.verificationStatus === 'verified' ? '子浪已验证' : '子浪待验证'}）`;
-  else if (primary.finalWaveInProgress) state = `${role}结构为${fullLabel}，但末浪可能仍在进行`;
+  else if (primary.framing === 'A') {
+    const verCn = primary.verificationStatus === 'verified' ? '子浪已验证' : '子浪待验证';
+    if (pm && pm.key !== 'impulse') {
+      const contWave = pm.key === 'combination' ? ((h && h.lean === 'xx' && h.xx && h.xx.aftermath) || `Y 浪${moveCn}`) : `C 浪${moveCn}`;
+      state = `${role}第一段已完成，结构为${fullLabel}（${verCn}）；大级别调整大概率未结束（${bounceCn}后仍有 ${contWave}风险）`;
+    } else {
+      state = `${role}已经完成，结构为${fullLabel}（${verCn}）`;
+      if (shallowFiveWave) {
+        state += `；但当前${bounceCn}仅${recVerb}前段 ${swingRecPct}%，五浪首段亦可仅为调整 a 腿，转势待${confirmVerb} ${px(ips.swingExtreme.price)} 确认`;
+      }
+    }
+  } else if (primary.finalWaveInProgress) state = `${role}结构为${fullLabel}，但末浪可能仍在进行`;
   else state = `${role}结构为${fullLabel}，仍在建`;
   L.push(`1. 大局研判：${px(first.from)} → ${px(last.to)} 的整体${moveCn}${state}。`);
   const altParts = [];
@@ -6064,30 +6924,59 @@ function renderBrief(meta, tree, { withTitle = true } = {}) {
   const ext = cb ? cb.projection.filter((t) => t.price > 0) : [];
   if (ext.length && primary.framing === 'A') {
     const lastLeg = cb.legs[cb.legs.length - 1];
-    altParts.push(`若${breakCn} ${px(a.invalidation)}，则按${briefPatternName(cb.label)}末浪（${lastLeg.name} 浪，${px(lastLeg.from)} 起）未完看延伸（${ext.map((t) => px(t.price)).join(' / ')}）`);
+    const triggerPx = cb.invalidation != null ? cb.invalidation : a.invalidation;
+    const peers = alts.filter((c) => c.finalWaveInProgress && c.invalidation === cb.invalidation && c.direction === cb.direction
+      && c.legs && c.legs.length && c.legs[c.legs.length - 1].from === lastLeg.from);
+    const peerNames = [...new Set([cb, ...peers].map((c) => briefPatternName(c.label)).filter(Boolean))].join('/');
+    const peerLegNames = [...new Set([cb, ...peers].map((c) => c.legs[c.legs.length - 1].name).filter(Boolean))].join('/');
+    const extLog = ext.some((t) => t.log) ? '，对数' : '';
+    altParts.push(`若${breakCn} ${px(triggerPx)}，则按${peerNames}末浪（${peerLegNames} 浪，${px(lastLeg.from)} 起）未完看延伸（${ext.map((t) => px(t.price)).join(' / ')}${extLog}）`);
   }
   if (altParts.length) L.push(`   ${altParts.join('；')}。`);
 
   // 2. 当前浪型：起点 → 摆动极值 + 内部性格 + 主选身份 + 现处回调/延伸
-  const ips = tree.inProgressStruct;
-  const h = a.bounceHyp;
   const lean = h ? h.lean : null;
   const leanCn = lean === 'three' ? '推动 3 浪（转势）' : lean === 'xx' ? 'X 连接浪（中继）' : lean === 'b' ? `B 浪（${bounceCn}）` : null;
+  const hasAxis2 = !!(tree.currentWaveStructures && Array.isArray(tree.currentWaveStructures.structures) && tree.currentWaveStructures.structures.length);
+  const unformed = !!(ips && ips.swingExtreme && !ips.swingChar && !hasAxis2);
   if (ips && ips.swingExtreme) {
-    const charCn = ips.swingChar === 'driving' ? '偏推动的 5 浪形态'
-      : ips.swingChar === 'corrective' ? '偏调整的 3 波形态' : '结构待明的形态';
     const hasPb = !!(ips.pullback && ips.pullback.to.index !== ips.swingExtreme.index);
-    const pat = swingPatternCn(ips);
-    let line = `2. 当前浪型：${px(ips.invalidation)} 启动的${bounceCn}（已至 ${px(ips.swingExtreme.price)}）内部走出${charCn}${pat ? `（${pat}）` : ''}`;
-    if (leanCn) line += `，主选为 ${leanCn}`;
+    let line;
+    if (unformed) {
+      const recPct = swingRecPct;
+      const recNote = recPct != null
+        ? (down
+          ? `，仅收复整段大跌（${px(first.from)}→${px(last.to)}）跌幅的 ${recPct}%`
+          : `，仅回吐整段大涨（${px(first.from)}→${px(last.to)}）涨幅的 ${recPct}%`)
+        : '';
+      const startWord = down ? '短线反抽' : '短线回落';
+      const stopWord = down ? '止跌' : '见顶';
+      line = `2. 当前浪型：自${down ? '低点' : '高点'} ${px(ips.invalidation)} ${startWord}至 ${px(ips.swingExtreme.price)}${recNote}，内部结构尚未成形，不能确认已${stopWord}`;
+      if (leanCn) line += `；暂按 ${leanCn}观察`;
+    } else {
+      const charCn = ips.swingChar === 'driving' ? '偏推动的 5 浪形态'
+        : ips.swingChar === 'corrective' ? '偏调整的 3 波形态' : '结构待明的形态';
+      const pat = swingPatternCn(ips);
+      line = `2. 当前浪型：${px(ips.invalidation)} 启动的${bounceCn}（已至 ${px(ips.swingExtreme.price)}）内部走出${charCn}${pat ? `（${pat}）` : ''}`;
+      if (leanCn) {
+        line += (shallowFiveWave && lean === 'three')
+          ? `，暂按大浪①（转势）与 X/B 调整首段 a 腿（中继）两可观察（仅${recVerb}前段 ${swingRecPct}%，须${confirmVerb} ${px(ips.swingExtreme.price)} 走${mainMoveCn}方偏转势）`
+          : `，主选为 ${leanCn}`;
+      }
+    }
     // 现价越过摆动极值时，回调/反抽或已结束——与第 4 条"已站上/已跌破"同口径
     const close = meta && meta.lastClose != null ? Number(meta.lastClose) : null;
     const extP = ips.swingExtreme.price;
     const beyond = close != null && (ips.structUp ? close > extP : close < extP);
-    const pt = hasPb ? ips.pullback.to : null;
+    const cwsB = tree.currentWaveStructures;
+    const usePeB = hasPb && cwsB && cwsB.ext === extP && isNoiseProvisionalTail(cwsB, ips);
+    const pt = hasPb ? (usePeB ? cwsB.pullbackExtreme : ips.pullback.to) : null;
     // 引擎已把越过的新极值并入摆动段（track-live-swing-extreme），beyond 只剩旧 JSON 的兜底
+    const amp = Math.abs(extP - ips.invalidation);
+    const retreatFrac = close != null && amp > 0 ? (ips.structUp ? (extP - close) / amp : (close - extP) / amp) : 0;
     if (beyond) line += `，现 ${px(close)} 已${ips.structUp ? '越过' : '跌破'} ${px(extP)}，仍在延伸中。`;
     else if (hasPb) line += `，目前处于${pbCn}/震荡中（${lastPivotCn(pt, meta, px(pt.price))}${close != null ? `，现 ${px(close)}` : ''}）。`;
+    else if (retreatFrac >= 0.382) line += `，现价 ${px(close)} 已从${ips.structUp ? '高点回落' : '低点反抽'}（回吐 ${(retreatFrac * 100).toFixed(0)}%，尚未确认新枢轴）。`;
     else line += '，仍在延伸中。';
     L.push(line);
   } else {
@@ -6100,7 +6989,6 @@ function renderBrief(meta, tree, { withTitle = true } = {}) {
   // 4. 关键目标与交易位置
   L.push('4. 关键目标与交易位置：');
   // 已被越过的阻力 / 已到的目标顺延到价位梯子中现价前方最近的档（slim-wave-tree-report）
-  const closeNow = meta && meta.lastClose != null ? Number(meta.lastClose) : null;
   const ahead = closeNow == null ? [] : collectPriceLevels(tree, meta)
     .filter((lv) => !lv.now && (down ? lv.price > closeNow : lv.price < closeNow))
     .sort((x, y) => Math.abs(x.price - closeNow) - Math.abs(y.price - closeNow));
@@ -6113,17 +7001,23 @@ function renderBrief(meta, tree, { withTitle = true } = {}) {
       : [0.5, 0.618].map((m) => ext - amp * m);
     fib.sort((x, y) => x - y);
     const zone = fib.map(px).join(' ~ ');
-    const turnCn = lean === 'three' ? '站稳开启 3 浪主升' : '突破提示下一上涨腿，转势仍需推动结构验证';
-    const turnCnDn = lean === 'three' ? '跌破开启 3 浪主跌' : '跌破提示下一下跌腿，转势仍需推动结构验证';
+    const turnCn = lean === 'three'
+      ? (shallowFiveWave ? '站稳开启 3 浪主升，此前仍防仅属调整 a 腿' : '站稳开启 3 浪主升')
+      : '突破提示下一上涨腿，转势仍需推动结构验证';
+    const turnCnDn = lean === 'three'
+      ? (shallowFiveWave ? '跌破开启 3 浪主跌，此前仍防仅属调整 a 腿' : '跌破开启 3 浪主跌')
+      : '跌破提示下一下跌腿，转势仍需推动结构验证';
     // 与最新收盘比对：区间已被穿越则点明失效，免得把早已跌破的支撑仍写成"低吸区"
     const close = meta && meta.lastClose != null ? Number(meta.lastClose) : null;
     if (down) {
-      const zoneNote = close != null && close < fib[0] ? `已跌破（现 ${px(close)}），回踩低吸区失效` : '回踩低吸区';
+      const zoneLabel = unformed ? '短线回踩支撑' : '回踩低吸区';
+      const zoneNote = close != null && close < fib[0] ? `已跌破（现 ${px(close)}），${zoneLabel}失效` : zoneLabel;
       L.push(`   * 下预警/支撑：${zone}（${zoneNote}）`);
       if (close != null && close > ext && ahead.length) L.push(`   * 上阻力/突破：${lvCn(ahead[0])}（${px(ext)} 已站上，现 ${px(close)}）`);
       else L.push(`   * 上阻力/突破：${px(ext)}（${close != null && close > ext ? `已站上（现 ${px(close)}）` : turnCn}）`);
     } else {
-      const zoneNote = close != null && close > fib[fib.length - 1] ? `已升破（现 ${px(close)}），反抽高抛区失效` : '反抽高抛区';
+      const zoneLabel = unformed ? '短线反抽阻力' : '反抽高抛区';
+      const zoneNote = close != null && close > fib[fib.length - 1] ? `已升破（现 ${px(close)}），${zoneLabel}失效` : zoneLabel;
       L.push(`   * 上预警/阻力：${zone}（${zoneNote}）`);
       if (close != null && close < ext && ahead.length) L.push(`   * 下支撑/破位：${lvCn(ahead[0])}（${px(ext)} 已跌破，现 ${px(close)}）`);
       else L.push(`   * 下支撑/破位：${px(ext)}（${close != null && close < ext ? `已跌破（现 ${px(close)}）` : turnCnDn}）`);
@@ -6137,13 +7031,36 @@ function renderBrief(meta, tree, { withTitle = true } = {}) {
     const allReached = tg.length && tg.every((t) => reached(t.price));
     // 续行浪名取数据层 aftermath，与轴③、JSON 同源（XX→Z、整段 X→Y、B→C）
     const zNote = (lean === 'b' ? h.b.aftermath : h.xx.aftermath) || `${lean === 'b' ? 'C' : 'Y'} 浪${down ? '下跌' : '上涨'}`;
-    const note = lean === 'three' ? `主选推动 3 浪，仅作参考${down ? '阻力' : '支撑'}`
+    const note = lean === 'three'
+      ? (shallowFiveWave && ips && ips.swingExtreme
+        ? `按转势推动 3 浪试算，须先${confirmVerb} ${px(ips.swingExtreme.price)} 确认，仅作参考${down ? '阻力' : '支撑'}`
+        : `主选推动 3 浪，仅作参考${down ? '阻力' : '支撑'}`)
       : (allReached ? `主选 ${lean === 'b' ? 'B' : 'X'}；目标均已到，警惕 ${zNote}` : `主选 ${lean === 'b' ? 'B' : 'X'}；到位后警惕 ${zNote}`);
     if (allReached && lean !== 'three' && ahead.length) {
       L.push(`   * ${bounceCn}目标位：主选 ${lean === 'b' ? 'B' : 'X'} 的常见目标均已到；前方看 ${ahead.slice(0, 2).map(lvCn).join(' / ')}；警惕 ${zNote}`);
     } else {
       L.push(`   * ${bounceCn}目标位：${tg.map((t) => `${px(t.price)}${reached(t.price) ? '（已到）' : ''}`).join(' / ')}（${note}）`);
     }
+  }
+  // 条件触发的顺大势续行目标（路径A：反弹/回调走完后 Y/C 浪；路径B：直接跌破/升破失效点后的续行或末浪延伸）
+  const contLines = [];
+  const af = resolveAftermathTargets(h);
+  if (af) {
+    contLines.push(`     - 若${bounceCn}在 ${px(af.anchor)} 附近${down ? '见顶' : '见底'}后走 ${af.waveLabel}：${af.targets.map((t) => px(t.price)).join(' / ')}（${af.log ? '对数；' : ''}${bounceCn}若延续则同步${down ? '上移' : '下移'}）`);
+  }
+  const cwsStructs = tree.currentWaveStructures && Array.isArray(tree.currentWaveStructures.structures)
+    ? tree.currentWaveStructures.structures : [];
+  const directCont = cwsStructs.find((s) => s.tier1 === 0 && s.id === 'cont-impulse-3' && s.directContinuation);
+  const dirProj = directCont && Array.isArray(directCont.projection)
+    ? directCont.projection.filter((t) => t.price > 0) : [];
+  if (dirProj.length) {
+    contLines.push(`     - 若直接${breakCn} ${px(a.invalidation)}（直接续${down ? '跌' : '涨'}）：${dirProj.map((t) => px(t.price)).join(' / ')}${dirProj.some((t) => t.log) ? '（对数）' : ''}`);
+  } else if (ext.length && primary.framing === 'A') {
+    contLines.push(`     - 若直接${breakCn} ${px(a.invalidation)}（末浪延伸）：${ext.map((t) => px(t.price)).join(' / ')}${ext.some((t) => t.log) ? '（对数）' : ''}`);
+  }
+  if (contLines.length) {
+    L.push(`   * ${down ? '下方下跌目标' : '上方延续目标'}（条件触发，仅比例参考）：`);
+    L.push(...contLines);
   }
   // 止跌后反弹确认（rebound-start-confirmation）：只写最近一条未越过的确认线
   const rbcNr = ips && ips.pullback && ips.pullback.narrative;
@@ -6153,8 +7070,10 @@ function renderBrief(meta, tree, { withTitle = true } = {}) {
     const what = typeof cn === 'function' ? cn(rbc, px, '') : cn;
     L.push(`   * 反弹确认：站上 ${px(rbc.next.price)}（${what.replace(/：.*$/, '')}；止跌低点 ${px(rbc.low.price)}）`);
   }
-  L.push('');
-  L.push('> 以上为概率性推断，非投资建议；明细见下方技术细节。');
+  if (withDisclaimer) {
+    L.push('');
+    L.push('> 以上为概率性推断，非投资建议；明细见下方技术细节。');
+  }
   return L.join('\n');
 }
 
@@ -6191,17 +7110,42 @@ function lastPivotCn(pt, meta, priceTxt = '', prefix = '最近') {
   return `${prefix}${pt && pt.type === 'H' ? '高点' : '低点'}${priceTxt ? ` ${priceTxt}` : ''}${when ? ` @ ${when}` : ''}`;
 }
 
+const PROVISIONAL_TAIL_MIN_RETRACE = 0.15;
+
+// 过滤无意义的右端未确认边界尾点：仅当存在更极端的 pullbackExtreme，且末尾枢轴为 provisional、
+// 对前段回撤的折返幅度不足 15% 时视为噪音（如刚开盘数分钟 K 线的小幅下影）。
+function isNoiseProvisionalTail(cws, ips = null) {
+  const pe = cws && cws.pullbackExtreme;
+  const lp = cws && cws.lastPivot;
+  if (!pe || !lp || Math.abs(pe.price - lp.price) <= 1e-9) return false;
+  const pbTo = ips && ips.pullback && ips.pullback.to;
+  const isProv = !!(lp.provisional || (pbTo && pbTo.provisional && Math.abs(pbTo.price - lp.price) <= 1e-9));
+  if (!isProv) return false;
+  const extPrice = Number.isFinite(cws.ext)
+    ? cws.ext
+    : (ips && ips.swingExtreme ? ips.swingExtreme.price : null);
+  if (!Number.isFinite(extPrice)) return false;
+  const pbAmp = Math.abs(pe.price - extPrice);
+  if (!(pbAmp > 0)) return false;
+  return Math.abs(lp.price - pe.price) / pbAmp < PROVISIONAL_TAIL_MIN_RETRACE;
+}
+
 // 轴②进行腿：终点=回撤极值；最后一个枢轴若不是它（回撤途中又反抽），另起一句标出，避免与腿终点混读。
-function currentLegEndCn(cws, meta, n) {
+function currentLegEndCn(cws, meta, n, ips = null) {
   const pe = cws && cws.pullbackExtreme;
   if (!pe) return null;
   const lp = cws.lastPivot;
-  const prefix = !lp || lp.price === pe.price ? '最近' : '回撤';
+  const ignoreLast = isNoiseProvisionalTail(cws, ips);
+  const sameOrIgnored = !lp || lp.price === pe.price || ignoreLast;
+  const prefix = sameOrIgnored ? '最近' : '回撤';
+  const subTf = pe.tf && meta && pe.tf !== meta.timeframe ? pe.tf : null;
+  const peMeta = subTf ? { ...meta, timeframe: subTf } : meta;
+  const tfNote = subTf ? `，${subTf}` : '';
   return {
     price: pe.price,
-    label: lastPivotCn(pe, meta, '', prefix),
-    labelWithPrice: lastPivotCn(pe, meta, n(pe.price), prefix),
-    lastCn: prefix === '回撤' ? lastPivotCn(lp, meta, n(lp.price)) : '',
+    label: `${lastPivotCn(pe, peMeta, '', prefix)}${tfNote}`,
+    labelWithPrice: `${lastPivotCn(pe, peMeta, n(pe.price), prefix)}${tfNote}`,
+    lastCn: sameOrIgnored ? '' : lastPivotCn(lp, meta, n(lp.price)),
   };
 }
 
@@ -6215,7 +7159,13 @@ function scopeTime(iso, meta, kind) {
   return ['1d', '1w', '1m', '1y'].includes(meta && meta.timeframe) ? text.slice(0, 10) : text;
 }
 
-// 报告顺序：简报标题 → 元信息（含扎针）→ 数浪范围 → 简报 4 条 + 免责声明 → <details>（轴①②③ + 用户数法评分 + 规则树）。
+function wrapDetails(summary, body) {
+  const text = String(body || '').trim();
+  if (!text) return '';
+  return `<details><summary>${summary}</summary>\n\n${text}\n\n</details>`;
+}
+
+// 报告顺序：简报标题 → 元信息（含扎针）→ 数浪范围 → 简报 4 条 + 免责声明 → <details>（轴①②③ + 折叠推算过程 + 用户数法评分 + 规则树）。
 // 现状研判 TL;DR 与大白话版由简报取代，不再输出；三轴仍按 consolidate-report-by-theme 单一权威呈现。
 function renderMarkdownReport(meta, tree, userEval, context = {}) {
   const lines = [];
@@ -6229,18 +7179,63 @@ function renderMarkdownReport(meta, tree, userEval, context = {}) {
   const scopeStart = scopeTime(scope.startUtc, meta, 'window'), scopeS = scopeTime(scope.structureStartUtc, meta, 'bar');
   lines.push(`> 数浪范围：从 ${scopeStart || '未知日期'} 起按${TF_CN[scope.timeframe] || scope.timeframe}数浪，起点${scope.startIsWindowExtreme ? '为窗口内极值' : '价格为'} ${formatPrice(scope.startPrice, pricePrecision)}${scopeS ? `（S @ ${scopeS}）` : ''}；${scope.note}。`);
   lines.push('');
-  lines.push(renderBrief(meta, tree, { withTitle: false }));
-  lines.push('');
-  lines.push(verbose ? '<details><summary>技术细节（轴①②③ 全文、数法打分）</summary>' : '<details><summary>技术细节（轴①②③）</summary>');
-  lines.push('');
-  // 默认只出一段大白话；周线/月线阶梯表与"顶层读法（自价格 0）"全文只在 --verbose 下输出
-  const pushBackground = () => {
-    if (!verbose) { lines.push(renderHigherDegreePlain(context.background, pricePrecision)); return; }
-    lines.push(renderHigherDegreeBackground(context.background, pricePrecision));
-    if (!context.topLevel) return;
-    lines.push(renderTopLevelReadings(context.topLevel, pricePrecision, { spikesShown: (context.background && context.background.spikes) || [] }));
-  };
+  const hasRecent = !!context.recent;
+  if (hasRecent) {
+    const hTfCn = TF_CN[meta && meta.timeframe] || (meta && meta.timeframe) || '';
+    lines.push(`## 大级别简报（${hTfCn}）`);
+    lines.push('');
+    lines.push(renderBrief(meta, tree, { withTitle: false, withDisclaimer: false }));
+    lines.push('');
+    const recentBrief = recentAnalysis.renderRecentBrief(module.exports, context.recent, meta, tree);
+    if (recentBrief) lines.push(recentBrief);
+    const outlook = recentAnalysis.renderCombinedOutlook(module.exports, tree, meta, context.recent);
+    if (outlook) lines.push(outlook);
+    lines.push('> 以上为概率性推断，非投资建议；明细见下方技术细节。');
+    lines.push('');
+  } else {
+    const outlook = recentAnalysis.renderCombinedOutlook(module.exports, tree, meta, null);
+    if (outlook) {
+      lines.push(renderBrief(meta, tree, { withTitle: false, withDisclaimer: false }));
+      lines.push('');
+      lines.push(outlook);
+      lines.push('> 以上为概率性推断，非投资建议；明细见下方技术细节。');
+      lines.push('');
+    } else {
+      lines.push(renderBrief(meta, tree, { withTitle: false }));
+      lines.push('');
+    }
+  }
   const ranked = tree ? renderRankedCounts(tree, pricePrecision, meta.spikes || [], meta, { verbose }) : '';
+  const curWave = tree ? renderCurrentWaveStructures(tree, pricePrecision, meta) : '';
+  const pp = pricePrecision == null && tree ? tree.pricePrecision : pricePrecision;
+  const swingSub = tree && tree.inProgressStruct && tree.inProgressStruct.swingSubDegree
+    ? renderSwingSubDegree(tree.inProgressStruct.swingSubDegree, pp)
+    : '';
+  const hasAxis2 = !!(curWave || swingSub);
+  const axis3 = tree ? renderAxis3(tree, pricePrecision, meta, { verbose, hasAxis2 }) : '';
+  const axesLabel = `${ranked ? '①' : ''}${hasAxis2 ? '②' : ''}${axis3 ? '③' : ''}` || '①②③';
+  const detailPrefix = hasRecent ? `大级别技术细节（${(meta && meta.timeframe) || ''} ` : '技术细节（';
+  lines.push(verbose ? `<details><summary>${detailPrefix}轴${axesLabel} 全文、数法打分）</summary>` : `<details><summary>${detailPrefix}轴${axesLabel}）</summary>`);
+  lines.push('');
+  // 默认先出大白话，周线/月线阶梯表与"顶层读法（自价格 0）"收进二级 <details>；--verbose 直接展开
+  const pushBackground = () => {
+    if (verbose) {
+      lines.push(renderHigherDegreeBackground(context.background, pricePrecision));
+      if (!context.topLevel) return;
+      lines.push(renderTopLevelReadings(context.topLevel, pricePrecision, { spikesShown: (context.background && context.background.spikes) || [] }));
+      return;
+    }
+    lines.push(renderHigherDegreePlain(context.background, pricePrecision));
+    if (!context.background || !context.background.available) return;
+    const detailParts = [renderHigherDegreeBackground(context.background, pricePrecision)];
+    if (context.topLevel) {
+      detailParts.push(renderTopLevelReadings(context.topLevel, pricePrecision, { spikesShown: (context.background && context.background.spikes) || [] }));
+    }
+    const summary = context.topLevel
+      ? '展开大级别推算过程（周/月线阶梯表、顶层读法）'
+      : '展开大级别推算过程（周/月线阶梯表）';
+    lines.push(wrapDetails(summary, detailParts.join('\n')), '');
+  };
   if (ranked) {
     lines.push(ranked);
     const parentRole = tree ? renderParentRole(tree, pricePrecision, context.background, context.topLevel, { verbose }) : '';
@@ -6250,14 +7245,20 @@ function renderMarkdownReport(meta, tree, userEval, context = {}) {
     lines.push('');
   }
   if (!ranked) pushBackground();
-  const curWave = tree ? renderCurrentWaveStructures(tree, pricePrecision, meta) : '';
   if (curWave) {
     lines.push(curWave);
+    if (swingSub) lines.push(swingSub);
     // ⏳ 腿的结构细化归轴②、紧随权威表（pullback-anchored-to-axis2）；目标位留在轴③
     const pbNarr = tree.inProgressStruct && tree.inProgressStruct.pullback && tree.inProgressStruct.pullback.narrative;
     if (pbNarr) {
       const pp = pricePrecision == null ? tree.pricePrecision : pricePrecision;
-      lines.push(verbose ? renderPullbackLegDetail(pbNarr, pp, { md: true, verbose }) : renderPullbackPlain(pbNarr, pp));
+      if (verbose) {
+        lines.push(renderPullbackLegDetail(pbNarr, pp, { md: true, verbose: true }));
+      } else {
+        lines.push(renderPullbackPlain(pbNarr, pp));
+        const pbDetail = renderPullbackLegDetail(pbNarr, pp, { md: true, verbose: false });
+        if (pbDetail) lines.push(wrapDetails('展开进行腿细化与推算过程（身份对照、各种读法、70% 线）', pbDetail), '');
+      }
       const rebound = renderReboundConfirmation(pbNarr, pp, { verbose });
       if (rebound) lines.push(rebound);
     }
@@ -6266,8 +7267,12 @@ function renderMarkdownReport(meta, tree, userEval, context = {}) {
     if (internalNote) lines.push(internalNote);
     lines.push('---');
     lines.push('');
+  } else if (swingSub) {
+    lines.push(`# 轴② 当前${tree.inProgressStruct.structUp ? '反弹' : '回调'}是什么结构`, '');
+    lines.push(swingSub);
+    lines.push('---');
+    lines.push('');
   }
-  const axis3 = tree ? renderAxis3(tree, pricePrecision, meta, { verbose }) : '';
   if (axis3) {
     lines.push(axis3);
     lines.push('---');
@@ -6292,9 +7297,15 @@ function renderMarkdownReport(meta, tree, userEval, context = {}) {
     lines.push('> `衰竭`=末端未达极值；`跨级别+N`=交替/浪个性等加分；`末级/不可再分`=该段太小不再拆。');
     lines.push('> `两可:A/B`=该腿现取A读法，也可读作B读法（同样零违规）；改此性格则上层结构翻向对侧族，详见表格下方的对侧点位附注。');
     lines.push('');
+    const treeText = renderTreeText(tree, 0, pricePrecision);
+    const treeLineCount = treeText ? treeText.split('\n').length : 0;
+    lines.push(`<details><summary>展开规则树（共 ${treeLineCount} 行）</summary>`);
+    lines.push('');
     lines.push('```');
-    lines.push(renderTreeText(tree, 0, pricePrecision));
+    lines.push(treeText);
     lines.push('```');
+    lines.push('');
+    lines.push('</details>');
     lines.push('');
     lines.push('**进行中结构（未确认）**');
     lines.push('');
@@ -6304,9 +7315,16 @@ function renderMarkdownReport(meta, tree, userEval, context = {}) {
     lines.push('');
   }
   lines.push('</details>');
+  if (hasRecent) {
+    const recentDetails = recentAnalysis.renderRecentDetails(module.exports, context.recent, meta, { verbose });
+    if (recentDetails) {
+      lines.push('');
+      lines.push(recentDetails);
+    }
+  }
   const md = lines.join('\n');
-  // 开发备注不进默认 md（形态标签本身随 JSON 保持不变）
-  return verbose ? md : md.replace(/；专章待补/g, '');
+  // 开发备注不进 md（形态标签本身随 JSON 保持不变）
+  return md.replace(/；专章待补/g, '');
 }
 
 // ============================================================
@@ -6580,10 +7598,13 @@ async function main() {
     console.log('Usage:\n  node analyze-wave-tree.js --product BTC-USD --tf 1d --start 2025-10-05T00:00:00+08:00 --end now\n'
       + '  node analyze-wave-tree.js --product AAPL --tf 1d --start 2023-01-01 [--apikey KEY]   # 美股：Twelve Data\n'
       + '  node analyze-wave-tree.js --product 600519 --tf 1d --start 2023-01-01               # A 股：东方财富\n'
-      + '  --verify-tf 15m|1h|4h|off  子浪验证下探周期（加密货币默认1h；15m 另取 15 分钟线，1h 主周期可借此下钻）\n'
+      + '  --verify-tf 5m|15m|1h|4h|off  子浪验证下探周期（加密货币 1h/5m 默认 5m，4h/1d/1w+ 默认 1h；5m 按需补拉局部窗口）\n'
+      + '  --recent-tf auto|1d|4h|1h|15m|5m|off  近期小级别联动周期（主周期 ≥4h 默认 auto 自适应，1h/5m 默认关）\n'
+      + '  --recent-start ISO8601        手动指定近期小级别起始时间（默认自动锚定大级别极值或进行中末浪起点）\n'
+      + '  --recent-verify-tf 5m|15m|1h|4h|off  近期小级别的子浪验证下探周期（默认按小级别自身周期取）\n'
       + '  node analyze-wave-tree.js --product BTC-USD --tf 1d --start 2025-10-05 --source coinbase  # 加密货币改用 Coinbase（USD）\n'
       + '  --refresh  重新拉取本次区间并更新缓存\n'
-      + '  --verbose  md 输出完整版式（规则树、子浪证据、书页出处、短周期的大级别背景全文）；默认只写进 JSON\n'
+      + '  --verbose  md 输出完整展开版（规则树、子浪证据、书页出处、已排除读法与对侧点位附注等）；默认只写进 JSON\n'
       + '  --background on|off  全部历史周线/月线背景（加密货币默认 on，股票关闭）\n'
       + '  --ignore-thin-spikes  截取疑似乌龙针并同步处理小时线；有量扎针保留\n'
       + '  --source coinbase|binance|twelvedata|eastmoney  手动指定数据源（加密货币默认 binance，USDT 计价）\n'
@@ -6598,8 +7619,21 @@ async function main() {
   const ignoreThinSpikes = argv.includes('--ignore-thin-spikes');
   const backgroundMode = argOf('--background') || 'on';
   if (argv.includes('--background') && !['on', 'off'].includes(argOf('--background'))) throw new Error('--background 须为 on / off');
-  const finestTf = argOf('--verify-tf') || (isStock ? 'off' : '1h');
-  if (!['off','4h','1h','15m'].includes(finestTf)) throw new Error('--verify-tf 须为 off / 4h / 1h / 15m');
+  const defaultVerifyTf = isStock ? 'off' : (args.tf === '1h' || args.tf === '5m' ? '5m' : '1h');
+  const finestTf = argOf('--verify-tf') || defaultVerifyTf;
+  if (!['off','4h','1h','15m','5m'].includes(finestTf)) throw new Error('--verify-tf 须为 off / 4h / 1h / 15m / 5m');
+  const recentTfArg = argOf('--recent-tf');
+  if (recentTfArg && !['auto','1d','4h','1h','15m','5m','off'].includes(recentTfArg.toLowerCase())) {
+    throw new Error('--recent-tf 须为 auto / 1d / 4h / 1h / 15m / 5m / off');
+  }
+  const recentStartArg = argOf('--recent-start');
+  if (recentStartArg && Number.isNaN(new Date(recentStartArg).getTime())) {
+    throw new Error(`--recent-start 时间格式无效：${recentStartArg}`);
+  }
+  const recentVerifyTfArg = argOf('--recent-verify-tf');
+  if (recentVerifyTfArg && !['off','4h','1h','15m','5m'].includes(recentVerifyTfArg.toLowerCase())) {
+    throw new Error('--recent-verify-tf 须为 off / 4h / 1h / 15m / 5m');
+  }
   if (isStock && !['1d', '1w'].includes(args.tf)) throw new Error(`股票仅支持 1d / 1w 周期，收到 ${args.tf}`);
 
   const end = args.end && String(args.end).toLowerCase() !== 'now' ? new Date(args.end) : new Date();
@@ -6630,9 +7664,17 @@ async function main() {
     const apiKey = argOf('--apikey') || process.env.TWELVE_DATA_API_KEY;
     ({ candles: base, name } = await marketData.fetchStockDaily({ product: args.product, market, source, start, end, apiKey }));
   }
+  const isHistoricalEnd = Boolean(args.end && String(args.end).toLowerCase() !== 'now');
   // 股票日线 timestamp 为交易日 UTC 零点，区间按日期比较（起止当天都算）
   const startTs = isStock ? Math.floor(Date.parse(`${start.toISOString().slice(0, 10)}T00:00:00Z`) / 1000) : Math.floor(start.getTime() / 1000);
   const endTs = Math.floor(end.getTime() / 1000);
+  if (!isStock && isHistoricalEnd) {
+    base = await clipHistoricalTailIfNeeded(base, {
+      barSec: fetchGran,
+      endTs,
+      fetchFinerFn: (gran, s, e) => cryptoFetch(args.product, gran, s, e, { refresh }),
+    });
+  }
   let candles = transformCandles(base, aggTf)
     .filter((c) => c.timestamp >= startTs && c.timestamp <= endTs)
     .map((c, i) => ({ ...c, index: i }));
@@ -6651,21 +7693,8 @@ async function main() {
   let fine = detectPivots(candles, 1, {});
   fine = anchorBoundaryExtremes(candles, fine);
   // beamK:4 → 顶层排名表可给「主选1+备选3」（rank-competing-wave-counts Q3）
-  const { tree, verifier, verificationOptions } = await require('./wave-subwave-verification').buildVerifiedCountTree(module.exports,fine,candles,{maxDepth:5,beamK:4,pricePrecision,product:args.product,mainTf:args.tf,finestTf,endTs,refresh,transformHourly,hourly:fetchGran === (finestTf === '15m' ? 900 : 3600) ? base : undefined,fetchHourly: source === 'binance' ? (p,g,s,e) => cryptoFetch(p,g,s,e,{refresh}) : undefined});
+  const { tree, verifier, verificationOptions } = await require('./wave-subwave-verification').buildVerifiedCountTree(module.exports,fine,candles,{maxDepth:5,beamK:4,pricePrecision,product:args.product,mainTf:args.tf,finestTf,endTs,refresh,transformHourly,hourly:fetchGran === (finestTf === '5m' ? 300 : finestTf === '15m' ? 900 : 3600) ? base : undefined,fetchHourly: source === 'binance' ? (p,g,s,e) => cryptoFetch(p,g,s,e,{refresh}) : undefined});
   if (tree) tree.pricePrecision = pricePrecision;
-
-  // 当前高点回撤叙述（narrate-current-pullback）：拆不出时下钻子级别补结构；叙述为可选增量，失败不阻断
-  // 股票不做子级别下钻（add-stock-data-sources：仅日线/周线，下钻依赖 Coinbase 分钟级）
-  if (!isStock && finestTf !== 'off') {
-    try {
-      const fetchClipped = ignoreThinSpikes
-        ? async (...fetchArgs) => spikeDetection.clipThinSpikes(await cryptoFetch(...fetchArgs, { refresh }), spikes).candles
-        : (source === 'binance' ? (...fetchArgs) => cryptoFetch(...fetchArgs, { refresh }) : undefined);
-      await enrichCurrentPullback(tree, { product: args.product, mainTf: args.tf, finePivots: fine, candles, refresh, endTs }, fetchClipped);
-    } catch (e) {
-      // 叙述属增量输出，取数/拆解失败时不影响主报告
-    }
-  }
 
   // --count "126296,80524,97963,57717"：把用户指定的数法喂进去逐条打分，并入报告
   let userEval = null;
@@ -6693,6 +7722,79 @@ async function main() {
     lastCloseTs: last ? last.timestamp : null,
     ...(spikes.length ? { spikes } : {}),
   };
+
+  // 近期小级别联动分析（recent-subdegree-wave-analysis）：大级别自身下探完成后，对最近极值起步段跑完整小级别引擎并实证回填
+  let recentResult = null;
+  if (recentTfArg !== 'off' && !(isStock && args.tf !== '1w')) {
+    const recentFetchFn = isStock
+      ? async () => base
+      : (p, gran, s, e, opts = {}) => cryptoFetch(p, gran, s, e, { refresh, ...opts });
+    try {
+      recentResult = await recentAnalysis.runRecentSubDegreeAnalysis({
+        engine: module.exports,
+        verifierModule: require('./wave-subwave-verification'),
+        higherTree: tree,
+        higherMeta: meta,
+        options: {
+          product: args.product,
+          mainTf: args.tf,
+          source,
+          isStock,
+          endTs,
+          isHistoricalEnd,
+          refresh,
+          pricePrecision,
+          quoteIncrement,
+          binanceSymbol: binSym,
+          market,
+          name,
+          displayTz: marketData.MARKETS[market].tz,
+          sourceLabel: SOURCE_LABELS[source],
+          requestedRecentTf: recentTfArg,
+          manualRecentStart: recentStartArg,
+          mainVerifyTf: finestTf,
+          explicitRecentVerifyTf: recentVerifyTfArg,
+          ignoreThinSpikes,
+          spikeDetection,
+        },
+        fetchCandlesFn: recentFetchFn,
+        transformHourly,
+        spikes,
+      });
+      if (recentResult) {
+        recentAnalysis.applyRecentFeedbackToHigherTree(module.exports, tree, recentResult, {
+          candles,
+          finePivots: fine,
+          opts: { maxDepth: 5, beamK: 4, pricePrecision },
+        });
+        recentResult.mapping = recentAnalysis.buildHigherDegreeMapping(module.exports, tree, meta, recentResult);
+      }
+    } catch (e) {
+      // 近期小级别联动属增量增强，失败时安全降级回既有下钻逻辑
+      recentResult = null;
+    }
+  }
+
+  // 当前极值起步段 & 当前高点回撤叙述：近期小级别已回填时跳过重复 4h 起步拆解，回撤叙述优先对齐近期小级别；均为可选增量，失败不阻断
+  // 股票不做子级别下钻（add-stock-data-sources：仅日线/周线，下钻依赖 Coinbase 分钟级）
+  if (!isStock && finestTf !== 'off') {
+    const fetchClipped = ignoreThinSpikes
+      ? async (...fetchArgs) => spikeDetection.clipThinSpikes(await cryptoFetch(...fetchArgs, { refresh }), spikes).candles
+      : (source === 'binance' ? (...fetchArgs) => cryptoFetch(...fetchArgs, { refresh }) : undefined);
+    if (!(tree.inProgressStruct && tree.inProgressStruct.swingChar)) {
+      try {
+        await enrichCurrentSwing(tree, { product: args.product, mainTf: args.tf, endTs, refresh }, fetchClipped);
+      } catch (e) {
+        // 子级别起步段拆解属增量输出，失败时不影响主报告
+      }
+    }
+    try {
+      const recentSub = tree.inProgressStruct && tree.inProgressStruct.pullbackRecentSub;
+      await enrichCurrentPullback(tree, { product: args.product, mainTf: args.tf, finePivots: fine, candles, refresh, endTs, recentSub }, fetchClipped);
+    } catch (e) {
+      // 叙述属增量输出，取数/拆解失败时不影响主报告
+    }
+  }
   const background = await loadHigherDegreeBackground(
     { product: args.product, source, isStock, mode: backgroundMode, end, refresh, structure: tree.primary,
       ...(source === 'binance' ? { fetchFiner: (...a) => cryptoFetch(...a) } : {}) },
@@ -6707,6 +7809,7 @@ async function main() {
   const stamp = `${stampCompact(start)}_${stampCompact(end)}`;
   const outName = args.out || `${safeProduct}_${args.tf}_${stamp}_tree.json`;
   const reportName = args.report || `${safeProduct}_${args.tf}_${stamp}_tree.md`;
+  const recentSerialized = recentResult ? recentAnalysis.serializeRecentResult(module.exports, recentResult) : null;
   await fs.writeFile(outName, JSON.stringify({
     meta,
     scope,
@@ -6721,8 +7824,9 @@ async function main() {
     counterTrendExcluded: tree.counterTrendExcluded || [],
     currentWaveStructures: serializeCurrentWaveStructures(tree),
     parentDegree: serializeMultiDegree(tree, args.tf),
+    ...(recentSerialized ? { recent: recentSerialized } : {}),
   }, null, 2), 'utf8');
-  await fs.writeFile(reportName, renderMarkdownReport(meta, tree, userEval, { scope, background, topLevel, verbose: argv.includes('--verbose') }), 'utf8');
+  await fs.writeFile(reportName, renderMarkdownReport(meta, tree, userEval, { scope, background, topLevel, recent: recentResult, verbose: argv.includes('--verbose') }), 'utf8');
 }
 
 if (require.main === module) {
@@ -6762,6 +7866,7 @@ module.exports = {
   evaluateChildRoles,
   deriveCurrentInternal,
   deriveParentDegree,
+  applyParentDegreeToAssessment,
   applyInProgressRuleGate,
   normRange,
   normGate,
@@ -6787,6 +7892,9 @@ module.exports = {
   buildDoubleZigzagManual,
   buildTripleZigzagManual,
   // M2 引擎
+  DRIVING,
+  CORRECTIVE,
+  ROLE_IMPULSE_LEADING,
   PATTERNS,
   ROLE_PATTERNS,
   roleAllows,
@@ -6805,8 +7913,10 @@ module.exports = {
   legsRespectOrigin,
   legOriginStrict,
   briefPatternName,
+  patternShortName,
+  waveLabelsFor,
   ORTHODOX_END_PATTERNS,
-  candidateViolations,
+  candidateViolations, candidateAuxiliary, fmtViolReason, pendingRatioOf, deferFinalLegFirstSub, buildCounterTrendFrameworkB, candidateLegs,
   coarsenByPairs,
   segmentations,
   sliceFine,
@@ -6834,7 +7944,7 @@ module.exports = {
   DIAG_ENUM_MAX_PIVOTS,
   DIAG_ENUM_KEEP,
   computeIncompleteness,
-  legProportionViolated,
+  legProportionViolated, gateFrameworkBCandidate,
   buildCounterTrendFrameworkB,
   annotateExtendingLegForks,
   buildRankedCounts,
@@ -6855,6 +7965,15 @@ module.exports = {
   appendLiveExtreme,
   // narrate-current-pullback
   tfStepDown,
+  MAIN_BAR_SEC,
+  TF_CN,
+  fmtTime,
+  fmtTimeSec,
+  lastPivotCn,
+  isNoiseProvisionalTail,
+  currentLegEndCn,
+  clipPartialTailCandle,
+  clipHistoricalTailIfNeeded,
   loadCandlesAndPivots,
   drillPullback,
   splitPullbackAtLow,
@@ -6874,11 +7993,16 @@ module.exports = {
   renderCompletedReading,
   buildExtensionReading,
   renderExtensionTargets,
+  extensionPlainTargets,
   EXTENSION_RULES,
   buildHigherDegreeReading,
   renderHigherDegree,
   readCombination,
   zwaveProjection,
+  analyzeSwingSubDegree,
+  enrichCurrentSwing,
+  renderSwingSubDegree,
+  syncPullbackExtremeToCws,
   enrichCurrentPullback,
   buildReboundConfirmation,
   reboundImpulseGate,
@@ -6893,11 +8017,14 @@ module.exports = {
   retraceLevelsWithConfluence,
   AXIS2_ROLE_RULES,
   bounceHypotheses,
+  resolveAftermathTargets,
   nearTermTrigger,
   renderBounceHypotheses,
   collectPriceLevels,
   renderPriceLadder,
   renderTreeText,
+  renderInProgressText,
+  renderReportMeta,
   evaluateExplicitCount,
   pointsFromPrices,
   renderExplicitVerdict,

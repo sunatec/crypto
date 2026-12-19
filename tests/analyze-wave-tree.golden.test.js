@@ -52,11 +52,20 @@ test('金标准：BTC 2026-10-05 回撤锚点、173% XX、升级线与轴③结�
   assert.doesNotMatch(nr.text, /按轴③主选/);
   assert.equal(nr.afterUpgrade.basis, 'generic');
   const report = t.renderAxis3(tree, 2);
-  // slim-wave-tree-report：回撤位进价位梯子；默认轴③只挂一句大白话条件目标，verbose 才挂逐形态条件段落
+  // slim-wave-tree-report：回撤位进价位梯子；默认轴③先出大白话条件目标，逐形态条件段落折叠在 <details>，verbose 直接展开
   const plain = t.renderPullbackTargetsPlain(nr, 2);
-  assert.ok(plain && report.includes(plain), '轴③默认只挂一句条件目标');
-  assert.ok(!report.includes('**(z) 浪两条路**'), '逐形态条件段落不进默认 md');
+  const targetsSec = report.slice(report.indexOf('## 进行中腿的条件目标'));
+  const foldTag = '<details><summary>展开各形态倍数、指引线与失效价</summary>';
+  const foldIdx = targetsSec.indexOf(foldTag);
+  assert.ok(foldIdx > 0, '默认 md 条件目标应带折叠块');
+  const targetsVisible = targetsSec.slice(0, foldIdx);
+  const targetsFolded = targetsSec.slice(foldIdx);
+  assert.ok(plain && targetsVisible.includes(plain), '轴③默认可见区挂大白话条件目标');
+  assert.ok(!targetsVisible.includes('见 `--verbose`'), '默认 md 不再留见 --verbose 占位');
+  assert.ok(!targetsVisible.includes('**(z) 浪两条路**'), '逐形态条件段落折叠在默认 md 的 <details> 内');
+  assert.ok(targetsFolded.includes(t.renderPullbackTargets(nr, 2, { compact: true })), '折叠块内含逐形态条件段落');
   const reportV = t.renderAxis3(tree, 2, null, { verbose: true });
+  assert.ok(!reportV.includes(foldTag), 'verbose 直接展开，不套条件目标折叠块');
   assert.ok(reportV.includes(t.renderPullbackTargets(nr, 2, { compact: true })), 'verbose 轴③挂回撤条件段落');
   assert.ok(!report.includes('## 回撤目标位'), '旧回撤目标位小节并入价位梯子');
   assert.ok(!report.includes('## 进行腿细化'), '结构细化不在轴③（轴③只留一句导读）');
@@ -123,7 +132,7 @@ test('金标准：序列化 schema 完整且可 round-trip', () => {
   assert.ok(Array.isArray(rt.children));
 });
 
-test('金标准：给我的数法打分——W-X-Y 保留单锯齿子角色要求，新增书§7.4完整Y通道闸门，OV-001仍是指引', () => {
+test('金标准：给我的数法打分——W-X-Y 保留单锯齿子角色要求，书§7.4完整Y通道为辅助条款，OV-001仍是指引', () => {
   const candles = rawCandles.map((c, i) => ({ ...c, index: i }));
   let fine = t.detectPivots(candles, 1, {});
   fine = t.anchorBoundaryExtremes(candles, fine);
@@ -142,8 +151,13 @@ test('金标准：给我的数法打分——W-X-Y 保留单锯齿子角色要�
   const double = res.results.find((r) => r.patternId === 'zigzag-double');
   assert.ok(double, '应含双锯齿读法');
   assert.ok(double.ruleResults.filter(rr=>!rr.desc.includes('0-x')).every(rr=>rr.pass),'OV-001不得成为硬失败');
-  assert.equal(double.ruleResults.find(rr=>rr.desc.includes('0-x')).pass,false,'书§7.4：实际完整Y路径越线');
-  assert.equal(double.total.tier1,double.grammarViolations+1,'新增通道失败与实际文法失败分别计分');
+  const channel = double.ruleResults.find(rr=>rr.desc.includes('0-x'));
+  assert.equal(channel.pass,false,'书§7.4：实际完整Y路径越线');
+  // demote-non-manual-rules：§7.4 在验证手册（§7.1）之外，越线只记辅助条款，不计硬违规
+  assert.equal(channel.source,'auxiliary');
+  assert.equal(double.total.tier1,double.grammarViolations,'辅助条款不计入 tier1');
+  assert.equal(double.total.auxiliary,1,'0-x 越线记一条辅助条款');
+  assert.notEqual(double.verificationStatus,'invalid','辅助条款不判无效');
   assert.equal(double.grammarViolations,0,double.legNotes.join('; '));
   assert.deepEqual([double.evidence[0].role,double.evidence[2].role],['zigzag','zigzag'],'W/Y仍须各自单锯齿，未知或改选不改变角色要求');
   assert.equal(double.grammarViolations,double.legNotes.length);
@@ -218,7 +232,7 @@ test('金标准：报告以 4 条简报开头，失效点=assessment.invalidatio
   assert.ok(md.includes(`3. 核心生死线（失效点）：${inv}`), `失效点应为 ${inv}`);
   assert.ok(md.includes('警惕 Y 浪下跌'), '主选 XX 时应提示警惕 Y 浪下跌');
   assert.ok(md.includes('非投资建议'), '应有免责声明');
-  assert.ok(md.includes('1. 大局研判：126296 → 57717.55 的整体下跌为主选 W 浪，已经完成，结构为单锯齿 Zigzag 5-3-5（子浪待验证）。'), '大局研判应写父级身份与完整形态名');
+  assert.ok(md.includes('1. 大局研判：126296 → 57717.55 的整体下跌为主选 W 浪，第一段已完成，结构为单锯齿 Zigzag 5-3-5（子浪待验证）；大级别调整大概率未结束（反弹后仍有 Y 浪下跌风险）。'), '大局研判应写父级身份与完整形态名');
   assert.ok(md.includes('备选：推动浪（大级别之字形 A 浪，现反弹为 B 浪）'), '备选应注明大级别身份');
   assert.ok(!md.includes('大级别背景见轴①') && !md.includes('触底看反弹/转势'), '旧指引与转势措辞应删除');
 });
@@ -283,7 +297,8 @@ test('金标准：摆动段内部三波列出各腿（括号记号低一级）�
   const legs = md.split('\n').find((l) => l.startsWith('内部各腿（括号记号为摆动段 '));
   assert.ok(legs, '应列出摆动段各腿');
   ['a', 'b', 'c'].forEach((lab, i) => assert.ok(legs.includes(`(${lab}) ${P(up.points[i].price)} → ${P(up.points[i + 1].price)}`), `${lab} 腿区间应出现`));
-  assert.ok(legs.includes('(b) 64669.42 → 62452.52 平台形 ⏳子浪待验证'), legs);
+  // 64669.42 → 61750.9 → 65559.5 → 62452.52：b 越过 a 起点、c 未破 a 终点且与 a 重叠，属标准顺势平台形（书§5.4.3）
+  assert.ok(legs.includes('(b) 64669.42 → 62452.52 顺势平台形 ⏳子浪待验证'), legs);
   assert.ok(md.includes('内部走出偏调整的 3 波形态（单锯齿，待确认）'), '简报第 2 条应带形态名');
   assert.ok(md.includes('内部性格：**三波(偏调整，单锯齿，待确认)**'), '轴②开头应带形态名');
   assert.ok(/→ 回撤中（未确认）：[\d.]+ → 最近(高|低)点 /.test(md) && !md.includes('→ 现回撤中（未确认）'), '轴①回撤行应标最近枢轴');

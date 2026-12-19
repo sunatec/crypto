@@ -17,6 +17,7 @@ const {
   drillPullback,
   enrichCurrentPullback,
   renderPullbackNarrative,
+  renderPullbackPlain,
   finalizePullbackAftermath,
 } = require('../analyze-wave-tree.js');
 
@@ -382,4 +383,60 @@ test('渲染只读：轴②身份变化后重渲文字随之更新，JSON 结局
   finalizePullbackAftermath(nr, 2);
   assert.match(nr.zwaveTargets.breakPath.aftermath, /#1 X连接浪\/B·中继\(先上后跌\) → c 腿 97510\.75/);
   assert.doesNotMatch(nr.zwaveTargets.breakPath.aftermath, /→ 浪③/);
+});
+
+test('enrichCurrentPullback：下钻窗口覆盖到 endTs / 日线末尾，不截断当天盘中新低（BTC 51100.24→47505.4）', async () => {
+  const day0 = Date.parse('2026-12-09T00:00:00Z') / 1000;
+  const day1 = Date.parse('2026-12-10T00:00:00Z') / 1000;
+  const endTs = Date.parse('2026-12-10T10:47:40Z') / 1000;
+  const swingHigh = { price: 51100.24, type: 'H', index: 2, timestamp: day0 };
+  const trueLowMain = { price: 47505.4, type: 'L', index: 3, timestamp: day1 };
+  const finePivots = [
+    { price: 40832.87, type: 'L', index: 0, timestamp: day0 - 4 * 86400 },
+    { price: 46000, type: 'H', index: 1, timestamp: day0 - 2 * 86400 },
+    swingHigh,
+    trueLowMain,
+  ];
+  // 2026-12-09 00:00 UTC ~ 2026-12-10 10:00 UTC 共 35 根 1h K 线：第19根低点 49123，第33根(12-10 09:00 UTC)新低 47505.4
+  const prices = [
+    50800, 50700, 50900, 51100.24, 50600, 50400, 50300, 50200, 50100, 50000,
+    49900, 49800, 49700, 49600, 49500, 49400, 49300, 49200, 49180, 49123,
+    49500, 49900, 50300, 50642.12, 50100, 49600, 49200, 48886, 48600, 48300,
+    48100, 47900, 47700, 47505.4, 47847.32,
+  ];
+  const hourly = prices.map((p, i) => ({
+    timestamp: day0 + i * 3600,
+    open: p,
+    high: p === 51100.24 ? 51100.24 : p + 10,
+    low: (p === 49123 || p === 47505.4) ? p : p - 10,
+    close: p,
+    volume: 100,
+  }));
+  const fetchStub = async (_prod, gran, start, end) => {
+    const s = Math.floor(start.getTime() / 1000);
+    const e = Math.floor(end.getTime() / 1000);
+    // 4h 下钻不够 4 枢轴，自动落到 1h
+    return gran === 3600 ? hourly.filter((c) => c.timestamp >= s && c.timestamp <= e) : [];
+  };
+
+  for (const ctxExtra of [{ endTs }, {}]) {
+    const tree = {
+      pricePrecision: 2,
+      inProgressStruct: {
+        structUp: true,
+        swingExtreme: swingHigh,
+        invalidation: 40832.87,
+        pullback: { from: swingHigh, to: trueLowMain, currentLegDir: 'down' },
+      },
+    };
+    const res = await enrichCurrentPullback(
+      tree,
+      { product: 'BTC-USD', mainTf: '1d', finePivots, candles: [], ...ctxExtra },
+      fetchStub,
+    );
+    assert.ok(res, '应产出叙述');
+    assert.equal(res.structureLine, 47505.4, '不应截断在 12-09 晚上的 49123');
+    assert.equal(res.structureLow.price, 47505.4);
+    assert.match(renderPullbackPlain(res, 2), /## 这段回调走完了吗（51100\.24 → 47505\.4）/);
+  }
 });

@@ -37,18 +37,22 @@ function line(a, b) {
   const intercept = a.price - slope * time(a);
   return { slope, intercept, at: x => intercept + slope * x };
 }
+// manualPass = 手册§6.2：不平行、向右收缩、交点在 e 终点之外（「只能一条水平」由不平行蕴含）。
+// auxPass = §6.6 外观（手册外辅助条款）：a-c 不水平、交点落在 a/b 最长浪价格区间内。
+// pass 保留旧口径（两者同时成立）。
 function triangleGeometry(points) {
   const [,a,b,c,d,e] = points;
   const ac = line(a,c), bd = line(b,d);
-  if (!ac || !bd || ac.slope === 0 || Math.abs(ac.slope-bd.slope) <= Number.EPSILON*Math.max(Math.abs(ac.slope),Math.abs(bd.slope))) return {pass:false};
+  if (!ac || !bd || Math.abs(ac.slope-bd.slope) <= Number.EPSILON*Math.max(Math.abs(ac.slope),Math.abs(bd.slope))) return {pass:false,manualPass:false,auxPass:false};
   const apexTime = (bd.intercept-ac.intercept)/(ac.slope-bd.slope);
   const apexPrice = ac.at(apexTime);
   const widthB = Math.abs(ac.at(time(b))-bd.at(time(b)));
   const widthE = Math.abs(ac.at(time(e))-bd.at(time(e)));
   const aLength = Math.abs(points[1].price-points[0].price), bLength = Math.abs(points[2].price-points[1].price);
   const interval = aLength >= bLength ? [points[0].price,a.price] : [a.price,b.price];
-  return { ac, bd, apexTime, apexPrice, pass:apexTime > time(e) && widthE < widthB
-    && apexPrice >= Math.min(...interval) && apexPrice <= Math.max(...interval) };
+  const manualPass = apexTime > time(e) && widthE < widthB;
+  const auxPass = ac.slope !== 0 && apexPrice >= Math.min(...interval) && apexPrice <= Math.max(...interval);
+  return { ac, bd, apexTime, apexPrice, manualPass, auxPass, pass:manualPass && auxPass };
 }
 // §6.14: A unrestricted; B inside, C/D <= 10% C gross, E <= 10% D gross.
 function triangleExcursion(ctx, leg) {
@@ -76,23 +80,24 @@ function failedC(candidate) {
 function parentChildIssues(id, children, accepts = () => true) {
   const child=i=>{ const c=children[i] && children[i].primary; return c && accepts(i,c) && !(c.score && c.score.failed && c.score.failed.length) ? c : null; };
   const issues=[];
-  const add=(key,desc,basis)=>issues.push({id:key,kind:'grammar',desc,basis,overshoot:0.25});
+  // source: 'manual' = 验证手册条款（硬）；'auxiliary' = 手册外正文条款（不计违规，排在指引后）。
+  const add=(key,desc,basis,source='manual')=>issues.push({id:key,kind:'grammar',desc,basis,source,overshoot:source==='auxiliary'?0:0.25});
   if(id==='zigzag') {
     const a=child(0), c=child(2);
     if(a && c && a.patternId==='diagonal-leading' && c.patternId.startsWith('diagonal-ending'))
       add('zigzag.children.diagonal-pair','a 为引导楔形时 c 不能是终结楔形','§4.1/§4.5');
     if(isTruncated(a) && isTruncated(c)) add('zigzag.children.not-both-truncated','a/c 不能同时出现第5浪衰竭','§4.1');
     if(a && c && c.patternId==='diagonal-ending-expanding' && !c.points.at(-1).provisional && (c.direction==='up' ? c.points.at(-1).price<=a.points.at(-1).price : c.points.at(-1).price>=a.points.at(-1).price))
-      add('zigzag.children.expanding-c-not-failed','扩散终结楔形 c 须超过 a 终点','§4.6');
+      add('zigzag.children.expanding-c-not-failed','扩散终结楔形 c 须超过 a 终点（手册外辅助条款）','§4.6','auxiliary');
   }
-  if(id.startsWith('flat') && isTruncated(child(2))) add('flat.children.c5-not-truncated','平台形 c 的第5浪不得衰竭','§5.3');
+  if(id.startsWith('flat') && isTruncated(child(2))) add('flat.children.c5-not-truncated','平台形 c 的第5浪不得衰竭（手册外辅助条款）','§5.3','auxiliary');
   if(id==='zigzag-double' || id==='zigzag-triple') for(const i of [0,2]) {
     if(failedC(child(i))) add(id+'.children.'+i+'-c-not-failed',(i===0?'w':'y')+' 的 c 浪不得失败','§7.1');
   }
   if(id==='triangle') {
     const e=child(4);
     if(e && e.patternId==='triangle' && e.children && e.children[4] && e.children[4].primary && e.children[4].primary.patternId==='triangle')
-      add('triangle.children.ee-not-triangle','e 可为三角形，但其 ee 不得再为三角形','§6.8');
+      add('triangle.children.ee-not-triangle','e 可为三角形，但其 ee 不得再为三角形（手册外辅助条款）','§6.8','auxiliary');
     for(const i of [0,2,3]) {
       const c=child(i);
       if(!c || !c.points || c.points.length<3) continue;

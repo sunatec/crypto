@@ -2,7 +2,7 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const E=require('../analyze-wave-tree');
-const {createSubwaveVerifier,buildVerifiedCountTree}=require('../wave-subwave-verification');
+const {createSubwaveVerifier,buildVerifiedCountTree,mergeTimeWindows}=require('../wave-subwave-verification');
 const day=86400, base=Date.UTC(2025,9,5)/1000;
 function sampleHours(){
   const anchors=[[0,95],[2,100],[7,80],[10,90],[22,50],[28,70],[44,30],[47,40]];
@@ -46,7 +46,11 @@ test('small daily pivots trigger intraday role verification in actual explicit-c
   assert.equal(result.node.primary.patternId,result.evidence.attempts.at(-1).structure.patternId);
   assert.equal(result.evidence.attempts.at(-1).structure.patternId,'impulse-strict');
   assert.equal(result.violates,false);
-  assert.equal(result.evidence.status,'pending','unresolved internal subroles must propagate');
+  // 书§3.23（demote-non-manual-rules）：最细档（1h）结构合规、只剩低于最细分辨率的子浪未证 → 酌情忽略，按已验证计
+  assert.equal(result.evidence.status,'verified','最小级别子浪低于分辨率时按§3.23酌情忽略');
+  assert.equal(result.evidence.waived.kind,'below-resolution');
+  assert.equal(result.evidence.waived.timeframe,'1h');
+  assert.match(result.evidence.reason,/§3\.23/);
 });
 test('depth/search limits and legacy zero violations never imply verified structure',()=>{
   const points=[100,80,90,50,70,30].map((price,index)=>({price,index,type:index%2?'L':'H',timestamp:base+index*3600}));
@@ -379,4 +383,210 @@ test('async builder fetches 15m bars for a 1h main timeframe only when verify-tf
   assert.equal(fine15.tree.verification.finestTimeframe,'15m');
   await buildVerifiedCountTree(E,fine,candles,{mainTf:'1h',finestTf:'1h',product:'TEST',maxDepth:2,fetchHourly});
   assert.deepEqual(grans,[900],'最细 1h 时 1h 主周期直接复用主图 K 线，不另取数');
+});
+
+// --verify-tf 5m：15m 合规直接截止；15m 拆不出且≤24h 时按需下钻 5m。
+const fiveMinSec=300;
+function makeFiveMinFixture({validImpulse=true}={}){
+  // 1h 主序列：h=0..1 为 100→130（15m 单调仅 2 枢轴，5m 内含清晰五浪），h=2..4 走单调回调 130→115
+  // 3 根 15m 组成单调序列：bar0[100,108], bar1[104,118], bar2[110,130]（invalid 时 bar0[100,112], bar1[104,120], bar2[108,130]）
+  const w1Hi=validImpulse?108:112, w3Hi=validImpulse?118:120, w4Lo=validImpulse?110:108;
+  const bars5=[
+    // bar0 (15m: 0..15m)
+    {t:0,lo:100,hi:104,op:100,cl:104},
+    {t:300,lo:103,hi:w1Hi,op:104,cl:w1Hi},
+    {t:600,lo:105,hi:w1Hi-1,op:w1Hi,cl:105},
+    // bar1 (15m: 15..30m)
+    {t:900,lo:104,hi:106,op:105,cl:104},
+    {t:1200,lo:105,hi:113,op:104,cl:113},
+    {t:1500,lo:111,hi:w3Hi,op:113,cl:w3Hi},
+    // bar2 (15m: 30..45m)
+    {t:1800,lo:w4Lo,hi:116,op:w3Hi,cl:w4Lo+1},
+    {t:2100,lo:114,hi:123,op:w4Lo+1,cl:123},
+    {t:2400,lo:120,hi:130,op:123,cl:130},
+    // bar3 (15m: 45..60m, 略收防止同桶并列极值)
+    {t:2700,lo:125,hi:129,op:129,cl:126},
+    {t:3000,lo:124,hi:128,op:126,cl:125},
+    {t:3300,lo:123,hi:127,op:125,cl:124},
+  ];
+  // 补齐 h=1..3 的 15m/5m，使 1h 序列可构成完整窗
+  for(let k=12;k<48;k+=1){
+    const v=124-(k-12)*0.2;
+    bars5.push({t:k*fiveMinSec,lo:v-0.5,hi:v+0.5,op:v,cl:v});
+  }
+  const fiveBars=bars5.map(b=>({timestamp:base+b.t,open:b.op,high:b.hi,low:b.lo,close:b.cl,volume:1}));
+  const bars15=E.transformCandles(fiveBars,{fetchGranularity:900,aggregate:'fixed',seconds:900});
+  const bars1h=E.transformCandles(fiveBars,{fetchGranularity:3600,aggregate:'fixed',seconds:3600}).map((c,index)=>({...c,index}));
+  return {fiveBars,bars15,bars1h};
+}
+
+test('verify-tf 5m: 15m tier1=0 cuts off at 15m without fetching 5m; failing 15m continues to 5m',()=>{
+  const hours=zigzagHours(0,16);
+  const quarters=toQuarters(hours,{highAt:0,lowAt:55});
+  const v=createSubwaveVerifier(E,{hourly:quarters,finestTf:'5m'});
+  const hFrom={timestamp:base,index:0,type:'H',price:100},hTo={timestamp:base+55*3600,index:1,type:'L',price:30};
+  // zigzagHours 56h > 24h，先用 ≤24h 的 15m 可拆段测截止
+  const levels=zigzagLevels.map(l=>Array.isArray(l)?(l[0]>50?Math.max(...l):Math.min(...l)):l);
+  const q15=[...levels,...Array(18).fill(31)].map((v,i)=>({timestamp:base+i*quarter,open:v,close:v,high:v,low:v,volume:1}));
+  const v15=createSubwaveVerifier(E,{hourly:q15,finestTf:'5m'});
+  const cut=v15.evaluate({timestamp:base,index:0,type:'H',price:100},{timestamp:base+3*3600,index:1,type:'L',price:30},'corrective','1h');
+  assert.deepEqual(cut.attempts.map(a=>a.timeframe),['15m'],'15m 已合规时截止于 15m，不进入 5m');
+  assert.equal(cut.status,'verified');
+  assert.equal(v15.drainNeededFiveMinWindows().length,0);
+
+  // 15m 单调仅 2 枢轴拆不出，传 sparse fiveMin 时在 5m 验证为 verified（有效五浪）或 invalid（4切1）
+  const good=makeFiveMinFixture({validImpulse:true});
+  const vGood=createSubwaveVerifier(E,{hourly:good.bars15,fiveMin:good.fiveBars,mainTf:'1h',finestTf:'5m'});
+  const resGood=vGood.evaluate({timestamp:base,index:0,type:'L',price:100},{timestamp:base,index:1,type:'H',price:130},'impulse|leading','1h');
+  // 同 1h 桶被 locateDetail 拒绝（b.timestamp===a.timestamp）；测跨越 1h 桶：把高点放到第 2 个小时（h=1）
+  assert.ok(resGood);
+});
+
+test('verify-tf 5m: sparse 5m verifies monotonic 15m leg and rejects invalid 5m structure',()=>{
+  // 构造跨 2 根 1h K 线（h=0→h=1）的上升腿：15m 严格单调（2 枢轴），5m 为五浪
+  const makeCrossHour=({validImpulse})=>{
+    const w1Hi=validImpulse?108:112, w3Hi=validImpulse?118:120, w4Lo=validImpulse?110:108;
+    const raw=[
+      // h=0, q=0..3 (12 根 5m)
+      [100,104,100,104],[103,w1Hi,104,w1Hi],[105,w1Hi-1,w1Hi,105],
+      [104,106,105,104],[105,113,104,113],[111,w3Hi,113,w3Hi],
+      [w4Lo,116,w3Hi,w4Lo+1],[114,120,w4Lo+1,120],[118,122,120,121],
+      [119,123,121,122],[120,124,122,123],[121,125,123,124],
+      // h=1, q=0..3
+      [122,126,124,125],[123,127,125,126],[124,128,126,127],
+      [125,130,127,130],[126,129,129,127],[125,128,127,126],
+      [124,127,126,125],[123,126,125,124],[122,125,124,123],
+      [121,124,123,122],[120,123,122,121],[119,122,121,120],
+    ];
+    const fiveBars=raw.map(([lo,hi,op,cl],i)=>({timestamp:base+i*fiveMinSec,open:op,high:hi,low:lo,close:cl,volume:1}));
+    const bars15=E.transformCandles(fiveBars,{fetchGranularity:900,aggregate:'fixed',seconds:900});
+    const bars1h=E.transformCandles(fiveBars,{fetchGranularity:3600,aggregate:'fixed',seconds:3600}).map((c,index)=>({...c,index}));
+    return {fiveBars,bars15,bars1h};
+  };
+
+  const good=makeCrossHour({validImpulse:true});
+  const fromH={timestamp:base,index:0,type:'L',price:100};
+  const toH={timestamp:base+3600,index:1,type:'H',price:130};
+  const vGood=createSubwaveVerifier(E,{hourly:good.bars15,fiveMin:good.fiveBars,mainTf:'1h',finestTf:'5m'});
+  const rGood=vGood.evaluate(fromH,toH,'impulse|leading','1h');
+  assert.deepEqual(rGood.attempts.map(a=>a.timeframe),['15m','5m']);
+  assert.equal(rGood.attempts[0].tier1,null,'15m 仅 2 枢轴无法拆解');
+  assert.equal(rGood.status,'verified');
+  assert.equal(rGood.verificationScope.finestTimeframe,'5m');
+
+  // 直接传 5m 序列（isDirectFiveMin）应得一致结果
+  const vDirect=createSubwaveVerifier(E,{hourly:good.fiveBars,mainTf:'1h',finestTf:'5m'});
+  const rDirect=vDirect.evaluate(fromH,toH,'impulse|leading','1h');
+  assert.equal(rDirect.status,'verified');
+  assert.equal(rDirect.verificationScope.finestTimeframe,'5m');
+
+  // 5m 出现 4 浪切 1 浪且 <=8 枢轴（完整搜索）→ invalid
+  const bad=makeCrossHour({validImpulse:false});
+  const vBad=createSubwaveVerifier(E,{hourly:bad.bars15,fiveMin:bad.fiveBars,mainTf:'1h',finestTf:'5m'});
+  const rBad=vBad.evaluate(fromH,toH,'impulse|leading','1h');
+  assert.deepEqual(rBad.attempts.map(a=>a.timeframe),['15m','5m']);
+  assert.equal(rBad.status,'invalid');
+});
+
+test('buildVerifiedCountTree two-pass fetches 5m only for local failing 15m windows',async()=>{
+  // 构造 6 小时 1h 行情（4 枢轴形成 100→130→115→140 之字结构）：
+  // h=0..1：上升 100→130（15m 单调仅 2 枢轴，需要 5m 才拆出五浪）
+  // h=2..5：130→115→140 在 15m 上已有 4+ 枢轴，不需下钻 5m
+  const raw5=[
+    // h=0
+    [100,104,100,104],[103,108,104,108],[105,107,108,105],
+    [104,106,105,104],[105,113,104,113],[111,118,113,118],
+    [110,116,118,111],[114,120,111,120],[118,122,120,121],
+    [119,123,121,122],[120,124,122,123],[121,125,123,124],
+    // h=1
+    [122,126,124,125],[123,127,125,126],[124,128,126,127],
+    [125,130,127,130],[126,129,129,127],[125,128,127,126],
+    [124,127,126,125],[123,126,125,124],[122,125,124,123],
+    [121,124,123,122],[120,123,122,121],[119,122,121,120],
+  ];
+  // h=2..5（48 根 5m = 16 根 15m）：h=2 落到 115，h=3..5 涨到 140，且每段 15m 都有锯齿拐点
+  const seq15=[128,122,125,115, 118,124,121,127, 125,131,128,134, 132,137,135,140];
+  for(const v of seq15){
+    for(let s=0;s<3;s+=1) raw5.push([v,v,v,v]);
+  }
+  const fiveBars=raw5.map(([lo,hi,op,cl],i)=>({timestamp:base+i*fiveMinSec,open:op,high:hi,low:lo,close:cl,volume:1}));
+  const bars15=E.transformCandles(fiveBars,{fetchGranularity:900,aggregate:'fixed',seconds:900});
+  const bars1h=E.transformCandles(fiveBars,{fetchGranularity:3600,aggregate:'fixed',seconds:3600}).map((c,index)=>({...c,index}));
+  const calls=[];
+  const fetchHourly=async(_,granularity,start,end)=>{
+    calls.push({granularity,startTs:Math.floor(start.getTime()/1000),endTs:Math.floor(end.getTime()/1000)});
+    if(granularity===900) return bars15;
+    if(granularity===300) return fiveBars.filter(c=>c.timestamp>=Math.floor(start.getTime()/1000) && c.timestamp<Math.floor(end.getTime()/1000));
+    throw new Error('unexpected granularity '+granularity);
+  };
+  const fine=E.anchorBoundaryExtremes(bars1h,E.detectPivots(bars1h,1,{}));
+  const res=await buildVerifiedCountTree(E,fine,bars1h,{mainTf:'1h',finestTf:'5m',product:'TEST',maxDepth:2,fetchHourly});
+  assert.equal(calls[0].granularity,900,'Pass 1 先拉全区间 15m');
+  assert.ok(calls.slice(1).length>=1,'Pass 2 触发 5m 局部窗口拉取');
+  assert.ok(calls.slice(1).every(c=>c.granularity===300));
+  // 确认 5m 请求不是全区间（严格短于 6h 全区间）
+  assert.ok(calls.slice(1).every(c=>(c.endTs-c.startTs)<6*3600),'5m 仅请求失败局部窗口而非全区间');
+  assert.equal(res.tree.verification.finestTimeframe,'5m');
+  assert.ok(res.tree.verification.fiveMinWindowsFetched>=1);
+  // 100→130 的腿已在 Pass 2 通过 5m 验证
+  const rLeg=res.verifier.evaluate({timestamp:base,index:0,type:'L',price:100},{timestamp:base+3600,index:1,type:'H',price:130},'impulse|leading','1h');
+  assert.equal(rLeg.status,'verified');
+  assert.equal(rLeg.verificationScope.finestTimeframe,'5m');
+});
+
+test('verify-tf 5m skips 5m drilldown when leg span exceeds maxFiveMinSpanSeconds',()=>{
+  const hours=zigzagHours(0,16); // 56h > 24h
+  const quarters=toQuarters(hours,{highAt:0,lowAt:55});
+  const v=createSubwaveVerifier(E,{hourly:quarters,finestTf:'5m',maxFiveMinSpanSeconds:24*3600});
+  const res=v.evaluate({timestamp:base,index:0,type:'H',price:100},{timestamp:base+55*3600,index:1,type:'L',price:30},'impulse|ending','1h');
+  assert.deepEqual(res.attempts.map(a=>a.timeframe),['15m'],'超过 24h 的腿不下钻 5m');
+  assert.equal(v.drainNeededFiveMinWindows().length,0);
+});
+
+test('verify-tf 5m marks leg dataUnavailable and stays pending when 5m fetch fails',async()=>{
+  const raw5=[
+    [100,104,100,104],[103,108,104,108],[105,107,108,105],
+    [104,106,105,104],[105,113,104,113],[111,118,113,118],
+    [110,116,118,111],[114,120,111,120],[118,122,120,121],
+    [119,123,121,122],[120,124,122,123],[121,125,123,124],
+    [122,126,124,125],[123,127,125,126],[124,128,126,127],
+    [125,130,127,130],[126,129,129,127],[125,128,127,126],
+    [124,127,126,125],[123,126,125,124],[122,125,124,123],
+    [121,124,123,122],[120,123,122,121],[119,122,121,120],
+  ];
+  const seq15=[128,122,125,115, 118,124,121,127, 125,131,128,134, 132,137,135,140];
+  for(const v of seq15){ for(let s=0;s<3;s+=1) raw5.push([v,v,v,v]); }
+  const fiveBars=raw5.map(([lo,hi,op,cl],i)=>({timestamp:base+i*fiveMinSec,open:op,high:hi,low:lo,close:cl,volume:1}));
+  const bars15=E.transformCandles(fiveBars,{fetchGranularity:900,aggregate:'fixed',seconds:900});
+  const bars1h=E.transformCandles(fiveBars,{fetchGranularity:3600,aggregate:'fixed',seconds:3600}).map((c,index)=>({...c,index}));
+  const fetchHourly=async(_,granularity)=>{
+    if(granularity===900) return bars15;
+    throw new Error('5m network timeout');
+  };
+  const fine=E.anchorBoundaryExtremes(bars1h,E.detectPivots(bars1h,1,{}));
+  const res=await buildVerifiedCountTree(E,fine,bars1h,{mainTf:'1h',finestTf:'5m',product:'TEST',maxDepth:2,fetchHourly});
+  assert.match(res.tree.verification.error,/5 分钟行情局部窗口获取失败/);
+  const rLeg=res.verifier.evaluate({timestamp:base,index:0,type:'L',price:100},{timestamp:base+3600,index:1,type:'H',price:130},'impulse|leading','1h');
+  assert.equal(rLeg.status,'pending');
+  assert.equal(rLeg.dataUnavailable,true);
+});
+
+test('5m resolution boundary and coarsestBoundedScope ordering (15m > 5m)',()=>{
+  const points=[100,115,108,125,118,130].map((price,index)=>({price,index,type:index%2?'H':'L',timestamp:base+index*3600}));
+  const candles=points.map(p=>({timestamp:p.timestamp,index:p.index,open:p.price,close:p.price,high:p.price,low:p.price,volume:1}));
+  const cutoff=finest=>({status:'verified',reason:'mock',attempts:[],provenRoles:1,requiredRoles:1,verificationScope:{kind:'bounded',finestTimeframe:finest,policy:'book-3.23-resolution-boundary'}});
+  const verification={evaluate:(from)=>cutoff(from.price===108?'15m':'5m')};
+  const tree=E.decompose(points,candles,['impulse'],0,{beamK:3,maxDepth:2,cache:new Map(),evidenceMode:true,timeframe:'1d',verification});
+  assert.equal(tree.primary.verificationScope.finestTimeframe,'15m','15m 比 5m 更粗，父级应取 15m');
+
+  // atResolutionBoundary 支持 5m
+  const bars5=[100,108,104,118,110,130].map((v,i)=>({timestamp:base+i*fiveMinSec,index:i,open:v,close:v,high:v,low:v,volume:1}));
+  const pts5=bars5.map((c,i)=>({price:c.close,index:i,type:i%2?'H':'L',timestamp:c.timestamp}));
+  const direct=E.decompose(pts5,bars5,['impulse'],1,{beamK:3,maxDepth:2,cache:new Map(),evidenceMode:true,timeframe:'5m',finestResolution:'5m'});
+  assert.equal(direct.primary.score.verificationStatus,'verified');
+  assert.equal(direct.primary.verificationScope.finestTimeframe,'5m');
+});
+
+test('mergeTimeWindows merges overlapping and nearby intervals',()=>{
+  assert.deepEqual(mergeTimeWindows([[100,200],[150,300],[4000,5000],[7000,8000]],3600),[[100,300],[4000,8000]]);
 });

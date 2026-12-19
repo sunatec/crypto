@@ -14,7 +14,17 @@ const code = text => text.split('\n').filter(line => !line.trim().startsWith('//
 test('CORE, SIGNALS and DIVERGENCE are byte-identical to the platform-validated versions', () => {
   assert.equal(sha(extractCore(production)), '7bea4f3a789c862e6beaa3ea2f21e60843f21b52c13cc4e7f9a7db61ba5479d0');
   assert.equal(sha(extractSection(production, 'SIGNALS')), 'f5869e11d7ccf2784cf9c66019167facfe4bf15c261020f22db3a422a8f0b178');
-  assert.equal(sha(extractSection(production, 'DIVERGENCE')), '89ebf4da55d2375b03948f98cb8691a1c6c0d27a5f3f477bfc4f31ea5f903d04');
+  assert.equal(sha(extractSection(production, 'DIVERGENCE')), '3c83d1362480e24f796c2144eb5644bf3f6d944fbc692ad8be5fe49413e65446');
+});
+
+test('a full signal layer stops confirming and keeps the signals already stored', () => {
+  const emit = production.slice(production.indexOf('chan_signal_emit('), production.indexOf('chan_signal_decide('));
+  assert(emit.includes('state.signals.size() < state.signalLimit'));
+  assert(emit.includes('state.blocked := true'));
+  assert(!emit.includes('state.signals.shift()'));
+  assert(production.includes('component.ordinal > source.lastOrdinal and not source.blocked'));
+  assert(production.includes('信号受限：'));
+  assert(production.includes('停止确认'));
 });
 
 test('the signal inputs exist with the agreed defaults, and nothing is on by accident', () => {
